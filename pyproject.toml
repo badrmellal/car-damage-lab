@@ -1,0 +1,40 @@
+[project]
+name = "car-damage-lab"
+version = "0.1.0"
+description = "DETR / RF-DETR / YOLO26 / SAM3 / DINOv3 on the Curacel car-damage dataset, with one shared eval harness"
+requires-python = ">=3.11,<3.14"
+
+dependencies = [
+    # torch and torchvision ship as a MATCHED PAIR. Never upgrade one alone --
+    # that is what produces `operator torchvision::nms does not exist`.
+    "torch>=2.6",
+    "torchvision>=0.21",
+    "transformers>=4.44",
+    "timm>=1.0",              # facebook/detr-resnet-50 default revision needs it
+    "pycocotools>=2.0.7",
+    "scipy>=1.11",            # linear_sum_assignment for the Hungarian matcher
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "matplotlib>=3.8",
+    "roboflow>=1.1",
+    "supervision>=0.25",
+    "jupyterlab>=4.2",
+    "ipywidgets>=8.1",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+# Installed per-notebook so a break in one doesn't block the others.
+rfdetr = ["rfdetr>=1.1"]
+yolo = ["ultralytics>=8.3"]
+seg = ["accelerate>=0.34"]
+
+[tool.setuptools.packages.find]
+include = ["cdlab*"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+ignore = ["E402", "E741"]

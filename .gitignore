@@ -1,0 +1,17 @@
+.venv/
+data/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+*.pt
+*.pth
+*.onnx
+
+# runs/ is NOT ignored wholesale: the README results table is generated from
+# runs/<model>/metrics.json and bench.json, so a fresh clone must be able to
+# reproduce the published table without retraining. Ignore only the heavy or
+# derived artefacts.
+runs/**/predictions.json
+runs/**/checkpoints/
+runs/**/*.ckpt
+runs/**/events.out.tfevents.*
