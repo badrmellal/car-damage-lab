@@ -225,8 +225,16 @@ plt.show()
 # otherwise notebook 04's comparison is measuring resolution.
 
 # %%
-SHORT_SIDE = 640      # 800 if you're on the 5080 and have the VRAM
-MAX_SIZE = 1024
+# 480 on Apple silicon, 800 on the 5080. This is a compute decision, and it is
+# the biggest single lever on epoch time: the backbone cost is linear in pixels
+# but encoder self-attention is quadratic in the feature grid, so 640 -> 480
+# (0.56x the pixels) cuts an epoch by roughly 40%.
+#
+# It costs AP on exactly the objects you care about -- thin scratches lose
+# resolution first. Whatever you pick, every model in the lab uses it, and it is
+# recorded in runs/config.json so notebooks 02-04 cannot silently disagree.
+SHORT_SIDE = 480
+MAX_SIZE = int(SHORT_SIDE * 1.6)   # keeps the same aspect-ratio cap as 640/1024
 
 train_ds = D.CocoDetection(
     splits["train"]["images"], splits["train"]["annotations"], maps,

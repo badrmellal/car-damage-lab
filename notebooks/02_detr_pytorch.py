@@ -427,11 +427,25 @@ plt.tight_layout(); plt.show()
 # Dry-run the schedule before spending the compute on it.
 
 # %%
-LR, LR_BACKBONE, WD = 1e-4, 1e-5, 1e-4
-EPOCHS = int(  # DETR converges slowly; this is the honest floor for a real result
-    12 if DEVICE.type == "mps" else 50
-)
-CLIP = 0.1
+# DETR's published recipe is lr=1e-4 (backbone 1e-5) at an EFFECTIVE BATCH OF 16
+# -- 2 images per GPU across 8 GPUs. Learning rate scales linearly with batch
+# size, so at batch 4 the reference LR is 4x too hot.
+#
+# What too-hot looks like, so you recognise it in the live plot: `loss_ce` keeps
+# falling (classification is easy and robust) while `loss_bbox` and `loss_giou`
+# bottom out and then climb back to their INITIAL values, and `grad_norm`
+# re-explodes. The box head has diverged and the classification curve hides it.
+# It shows up as the LR ramp approaches its peak.
+REFERENCE_BATCH, REFERENCE_LR = 16, 1e-4
+LR = REFERENCE_LR * BATCH / REFERENCE_BATCH      # 2.5e-5 at batch 4
+LR_BACKBONE = LR / 10                            # the 10x rule is DETR's, not the scaling rule's
+WD, CLIP = 1e-4, 0.1
+
+# 15k train images at batch 4 is ~3.8k steps/epoch. On MPS at 480px that is
+# ~75 min/epoch, so 8 epochs is ~10h. On the 5080 run the full recipe.
+EPOCHS = 8 if DEVICE.type == "mps" else 50
+
+print(f"batch={BATCH}  lr={LR:.2e}  backbone_lr={LR_BACKBONE:.2e}  epochs={EPOCHS}")
 
 def make_optimizer(m=model):
     backbone = [p for n, p in m.named_parameters() if "backbone" in n and p.requires_grad]
@@ -495,6 +509,14 @@ CKPT.mkdir(parents=True, exist_ok=True)
 best = float("inf")
 t_start = time.perf_counter()
 
+# Divergence guard. A too-hot LR makes the box head blow up while `loss_ce` keeps
+# falling, so watching total loss alone will not catch it -- and on a 10-hour run
+# you find out tomorrow. `loss_giou` is the sensitive term: track its floor and
+# abort if the smoothed value climbs back above it by GIOU_TOLERANCE.
+giou_floor = float("inf")
+GIOU_TOLERANCE = 1.5
+diverged = False
+
 for epoch in range(EPOCHS):
     model.train()
     for pv, pm, tg in train_loader:
@@ -519,14 +541,28 @@ for epoch in range(EPOCHS):
     live.log_val(loss=vl["loss"], loss_ce=vl["loss_ce"],
                  loss_bbox=vl["loss_bbox"], loss_giou=vl["loss_giou"])
     live.draw()
-    print(f"epoch {epoch+1}/{EPOCHS}  val_loss={vl['loss']:.4f}  "
-          f"elapsed={(time.perf_counter()-t_start)/60:.1f} min")
+
+    elapsed = (time.perf_counter() - t_start) / 60
+    lr_now = optimizer.param_groups[0]["lr"]
+    print(f"epoch {epoch+1}/{EPOCHS}  val_loss={vl['loss']:.4f}  lr={lr_now:.2e}  "
+          f"elapsed={elapsed:.1f} min  eta={elapsed / (epoch + 1) * (EPOCHS - epoch - 1):.0f} min")
 
     if vl["loss"] < best:
         best = vl["loss"]
         torch.save({"model": model.state_dict(), "epoch": epoch, "val_loss": best}, CKPT / "best.pt")
 
-print(f"done in {(time.perf_counter()-t_start)/60:.1f} min, best val_loss {best:.4f}")
+    giou_now = live._ema.get("loss_giou", float("inf"))
+    giou_floor = min(giou_floor, giou_now)
+    if giou_now > GIOU_TOLERANCE * giou_floor:
+        diverged = True
+        print(f"\n!! DIVERGED: smoothed loss_giou is {giou_now:.3f}, "
+              f"{giou_now / giou_floor:.2f}x its floor of {giou_floor:.3f}.")
+        print(f"   The box head has blown up. Lower LR (currently {LR:.2e}) and restart; "
+              f"best.pt from epoch {epoch} is still on disk.")
+        break
+
+print(f"{'ABORTED' if diverged else 'done'} in {(time.perf_counter()-t_start)/60:.1f} min, "
+      f"best val_loss {best:.4f}")
 
 # %% [markdown]
 # **Reading the curves.** `grad_norm` pinned at exactly 0.1 for many steps means

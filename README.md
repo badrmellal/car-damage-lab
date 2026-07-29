@@ -29,8 +29,9 @@ Input resolution is a *protocol* decision, declared once in `runs/config.json`,
 not a per-model knob you tune.
 
 **But it cannot be made truly equal, and pretending otherwise would be the
-dishonest part.** DETR resizes the short side to 640 and preserves aspect ratio;
-RF-DETR square-resizes to the nearest multiple of 56 (616); YOLO letterboxes.
+dishonest part.** At the declared short side of 480, DETR resizes the short side
+to 480 and preserves aspect ratio; RF-DETR square-resizes to the nearest multiple
+of 56 (504); YOLO letterboxes.
 Those are architecturally forced, and on a 4:3 photo the pixel counts differ by
 roughly 1.7×. The protocol therefore fixes the *declared* short side and
 **reports the measured megapixels actually fed to each model** as a table

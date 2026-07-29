@@ -88,8 +88,8 @@
     "21": 22
   },
   "num_classes": 22,
-  "short_side": 640,
-  "max_size": 1024,
+  "short_side": 480,
+  "max_size": 768,
   "batch_size": 4,
   "stats": {
     "train": {

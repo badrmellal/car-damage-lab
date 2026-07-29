@@ -63,7 +63,31 @@ def to_notebook(path: Path) -> Path:
     return out
 
 
+def has_outputs(nb_path: Path) -> bool:
+    try:
+        nb = json.loads(nb_path.read_text())
+    except Exception:
+        return False
+    return any(c.get("outputs") or c.get("execution_count") for c in nb.get("cells", []))
+
+
 if __name__ == "__main__":
-    targets = [Path(a) for a in sys.argv[1:]] or sorted(Path("notebooks").glob("*.py"))
+    args = [a for a in sys.argv[1:] if a != "--force"]
+    force = "--force" in sys.argv
+
+    targets = [Path(a) for a in args] or sorted(Path("notebooks").glob("*.py"))
     for p in targets:
+        out = p.with_suffix(".ipynb")
+        # Regenerating clobbers executed outputs, and an epoch of DETR is hours.
+        # Refuse when the .ipynb has results in it and the .py has not changed
+        # since -- naming the file explicitly, or --force, overrides.
+        if (
+            not force
+            and not args
+            and out.exists()
+            and has_outputs(out)
+            and out.stat().st_mtime > p.stat().st_mtime
+        ):
+            print(f"{out}  SKIPPED (has outputs, newer than the .py) -- pass it by name or --force")
+            continue
         print(f"{p} -> {to_notebook(p)}  ({len(split_cells(p.read_text()))} cells)")
