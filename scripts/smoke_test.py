@@ -618,4 +618,285 @@ assert RP.main(cli + ["--check"]) == 1, "--check must fail on a stale README"
 plt.close("all")
 print("report CLI round trip + --check staleness detection ok")
 
+# --- 11. smallclass --------------------------------------------------------
+# The metric variants for a fine-grained taxonomy of small/thin objects. Every
+# claim in cdlab/smallclass.py that can be checked without a real model is
+# checked here: agreement with stock pycocotools where it promises agreement,
+# an exact partition of the GT where it promises a partition, and shared
+# bootstrap replicates where it promises replicates comparable to report.py's.
+print("\n--- smallclass ---")
+import warnings
+
+from cdlab import smallclass as SC
+
+GT_JSON = splits["valid"]["annotations"]
+P_GOOD, P_BAD = preds[res.name], preds[res2.name]
+
+# `load_gt` must pass an already-parsed COCO through, or a sweep reparses per call
+_g = SC.load_gt(GT_JSON)
+assert SC.load_gt(_g) is _g, "load_gt must not reparse an already-loaded COCO"
+
+# the thresholded-predictions guard: acc's lowest score is 0.02, i.e. 20x MIN_SCORE
+with warnings.catch_warnings(record=True) as _w:
+    warnings.simplefilter("always")
+    SC.build_eval(GT_JSON, P_GOOD)
+assert any("look thresholded" in str(x.message) for x in _w), \
+    "a prediction set missing its low-confidence tail must warn"
+try:
+    SC.build_eval(GT_JSON, [])
+    raise AssertionError("empty predictions must raise NoDetections")
+except E.NoDetections:
+    pass
+_rejected = False
+try:
+    SC.build_eval(GT_JSON, P_GOOD, surrogate="not-an-axis")
+except ValueError:
+    _rejected = True
+assert _rejected, "an unknown surrogate axis must be rejected"
+# the surrogate rewrite must land on a private copy: a notebook loads the GT once and reuses
+# it, and a rewritten `area` silently moves boxes between COCO's own s/m/l buckets forever after
+_areas_before = [a["area"] for a in sorted(_g.anns.values(), key=lambda x: x["id"])]
+SC.build_eval(_g, P_GOOD, surrogate="log_aspect", area_rng=[[0.0, 1e9]], area_lbl=["all"])
+assert [a["area"] for a in sorted(_g.anns.values(), key=lambda x: x["id"])] == _areas_before, \
+    "build_eval left the caller's GT with rewritten areas"
+print("build_eval guards ok (thresholded warning, NoDetections, bad axis, GT not mutated)")
+
+warnings.simplefilter("ignore", UserWarning)   # the tail warning is now proven; stop repeating it
+
+# --- the headline triad, and the claim that `macro` IS stock COCO mAP
+hv = SC.headline_variants(GT_JSON, P_GOOD, maps.names)
+assert list(hv) == ["class_agnostic", "pooled", "macro"], f"order is the argument: {list(hv)}"
+assert all(isinstance(v, SC.VariantResult) for v in hv.values())
+assert abs(hv["macro"].ap50 - res.metrics["AP50"]) < 1e-9, \
+    f"macro variant must BE stock COCO mAP: {hv['macro'].ap50} != {res.metrics['AP50']}"
+assert abs(hv["macro"].ap - res.metrics["AP"]) < 1e-9
+for k, v in hv.items():
+    assert v.ap_per_iou.shape == (10,), (k, v.ap_per_iou.shape)
+    assert v.n_gt == vc.n_annotations, f"{k}: n_gt {v.n_gt} != {vc.n_annotations} GT boxes"
+    assert v.n_dt_in_stratum == v.n_dt - v.n_dt_ignored
+    assert v.underpowered is (v.n_gt < SC.UNDERPOWERED)
+    print(f"  {k:<15} AP={v.ap:.4f} AP50={v.ap50:.4f} n_gt={v.n_gt} n_dt={v.n_dt} "
+          f"n_dt_ignored={v.n_dt_ignored} n_dt_in_stratum={v.n_dt_in_stratum}")
+print("headline triad ok; `macro` reproduces cdlab.evaluate to 1e-9")
+
+# AP^Pool's stated invariant: on a single-class problem it must reproduce pycocotools
+_g1 = json.loads(Path(GT_JSON).read_text())
+_p1 = TMP / "gt_single_class.json"
+_p1.write_text(json.dumps(dict(
+    _g1, categories=[{"id": 1, "name": "damage"}],
+    annotations=[dict(a, category_id=1) for a in _g1["annotations"]])))
+_ev1 = SC.build_eval(_p1, [dict(p, category_id=1) for p in P_GOOD])
+_pooled1 = SC.pooled_ap(_ev1)
+_macro1 = np.array([SC._ap(_ev1.eval["precision"], i) for i in range(10)])
+assert np.allclose(_pooled1, _macro1, atol=1e-9), (_pooled1, _macro1)
+print("pooled_ap reproduces pycocotools exactly on a single-class problem")
+
+# --- shared replicates: smallclass must land on report.py's exact resamples
+_n_img = len(vc.image_ids)
+orders = SC.shared_orders(_n_img, n_boot=25, seed=0)
+assert orders.shape == (25, _n_img)
+_ev_macro = SC.build_eval(GT_JSON, P_GOOD)
+_before = np.array(_ev_macro.eval["precision"])
+_reps = SC.bootstrap_variant(_ev_macro, orders)
+assert np.allclose(_ev_macro.eval["precision"], _before), \
+    "bootstrap_variant must restore the COCOeval it borrowed"
+# `boot` above came from report.bootstrap_ap50(n_boot=25, seed=0) on these images.
+# Identical numbers are the whole point: variants scored on different replicates
+# are not comparable, and every sign-flip fraction computed from them is fiction.
+assert np.allclose(_reps, boot.samples[res.name], atol=1e-12), \
+    "smallclass replicates diverged from report.bootstrap_ap50's -- not comparable"
+_ident = SC.bootstrap_variant(_ev_macro, np.arange(_n_img)[None, :])
+assert abs(_ident[0] - hv["macro"].ap50) < 1e-9, "identity resample must reproduce the point estimate"
+_pooled_reps = SC.bootstrap_variant(_ev_macro, np.arange(_n_img)[None, :], mode="pooled")
+assert abs(_pooled_reps[0] - hv["pooled"].ap50) < 1e-9
+print(f"bootstrap_variant matches report.bootstrap_ap50 on all 25 shared replicates "
+      f"(AP50 {_reps.mean():.4f}+/-{_reps.std():.4f})")
+
+hvb = SC.headline_variants(GT_JSON, P_GOOD, maps.names, boot_orders=orders)
+assert all(v._replicates is not None and v._replicates.shape == (25,) for v in hvb.values())
+print("headline_variants threads boot_orders into all three variants")
+
+# --- percentile strata on a surrogate scalar
+for ax in SC.AXES:
+    _sv_c, _sv_p = SC.surrogate_values(vc, ax), SC.surrogate_values(GT_JSON, ax)
+    assert np.allclose(np.sort(_sv_c), np.sort(_sv_p)), f"{ax}: CocoData and path disagree"
+    _cuts, _pcts = SC.derive_cuts(_sv_c, (25, 50, 75))
+    assert _cuts == sorted(_cuts) and _pcts == [25.0, 50.0, 75.0]
+    print(f"  {ax:<14} n={len(_sv_c)} cuts={[round(c_, 4) for c_ in _cuts]}")
+try:
+    SC.surrogate_values(GT_JSON, "not-an-axis")
+    raise AssertionError("an unknown surrogate axis must raise")
+except ValueError:
+    pass
+# the cuts must be derived from the boxes COCOeval actually scores. The synthetic split has a
+# w=0 box (guard 3), which `_surrogate`'s 1e-6 floor maps to |log2| ~ 25 and which would
+# otherwise drag every percentile into the thinnest stratum -- the stratum the argument is about.
+_all_sv, _cut_sv = SC.surrogate_values(vc, "log_aspect", scored_only=False), SC.surrogate_values(vc, "log_aspect")
+assert len(_cut_sv) < len(_all_sv) and _all_sv.max() > 15.0 > _cut_sv.max(), \
+    (len(_cut_sv), len(_all_sv), float(_all_sv.max()), float(_cut_sv.max()))
+print(f"cut population excludes iscrowd/degenerate GT: {len(_cut_sv)}/{len(_all_sv)} boxes, "
+      f"max |log2(w/h)| {_all_sv.max():.1f} -> {_cut_sv.max():.1f}")
+
+st = SC.stratified_ap(GT_JSON, P_GOOD, axis="min_side_rel", boot_orders=orders[:5])
+_pct = [k for k in st if not k.startswith("coco_")]
+_coco = [k for k in st if k.startswith("coco_")]
+assert _coco == ["coco_all", "coco_small", "coco_medium", "coco_large"], _coco
+# the surrogate-area mechanism only means anything if the strata are a partition:
+# every GT box in exactly one, none ignored on one side and counted on the other
+assert sum(st[k].n_gt for k in _pct) == vc.n_annotations, \
+    f"percentile strata are not a partition: {sum(st[k].n_gt for k in _pct)} != {vc.n_annotations}"
+assert st["coco_all"].n_gt == vc.n_annotations
+assert all(st[k]._replicates.shape == (5,) for k in _pct)
+# BENCHMARK 3.3 guard 3: no stratum number without its CI -- including the comparison rows,
+# which are exactly the ones the percentile-vs-absolute disagreement is measured against
+assert all(st[k]._replicates.shape == (5,) for k in _coco), "the coco_* rows need a CI too"
+# and they must be COCO: macro (useCats=1) on the GT's own `area`, not a class-agnostic number
+# recomputed on the w*h areas the stratifier rewrote
+for _k, _m in (("coco_all", "AP"), ("coco_small", "APs"), ("coco_medium", "APm"), ("coco_large", "APl")):
+    _stock = res.metrics[_m]
+    assert (abs(st[_k].ap - _stock) < 1e-9 if _stock > -1 else np.isnan(st[_k].ap)), \
+        f"{_k}={st[_k].ap} is not COCO's {_m}={_stock}"
+print("coco_* rows reproduce cdlab.evaluate's AP/APs/APm/APl exactly")
+for k in _pct:
+    print(f"  {k:<32} n_gt={st[k].n_gt:<4} AP50={st[k].ap50:.4f}")
+assert sum(v.n_gt for k, v in SC.stratified_ap(
+    GT_JSON, P_GOOD, axis="log_aspect", percentiles=(50,), use_cats=True).items()
+    if not k.startswith("coco_")) == vc.n_annotations, "use_cats=True must still partition"
+assert sum(v.n_gt for k, v in SC.stratified_ap(
+    GT_JSON, P_GOOD, axis="min_side", cuts=[30.0, 60.0]).items()
+    if not k.startswith("coco_")) == vc.n_annotations, "explicit cuts must still partition"
+print("stratified_ap partitions the GT exactly on every axis")
+
+# tied percentiles (a dataset of repeated box sizes) must not collapse two strata
+# onto one dict key and silently drop a stratum's AP
+for _c in ([0.05, 0.05, 0.05], [10.00001, 10.00002, 10.00003]):
+    _r, _l = SC._strata(None, "min_side", cuts=_c)
+    assert len(_l) == len(set(_l)) == len(_r), (_c, _l)
+print("tied/near-tied percentile cuts keep one distinct key per stratum")
+
+# --- IoU as a short-side test
+assert np.allclose(SC.edge_tolerance_px([0.5, 0.75], 12.0), [4.0, 12.0 / 7]), "d = h(1-t)/(1+t)"
+assert float(SC.edge_tolerance_px(1.0, 30.0)) == 0.0
+
+sw = SC.iou_sweep(GT_JSON, P_GOOD, axis="log_aspect", percentiles=(50,))
+_strata_keys = [k for k in sw if k.startswith("log_aspect")]
+assert len(_strata_keys) == 2, _strata_keys
+for s_ in _strata_keys:
+    assert sw[s_].shape == sw["iou_thrs"].shape
+    assert all(f"{_p}|{s_}" in sw for _p in ("n_gt", "n_dt_in", "short_side_px"))
+    assert np.all(np.diff(sw[s_]) <= 1e-9), f"AP must be non-increasing in the IoU threshold ({s_})"
+    print(f"  {s_:<28} n_gt={int(sw['n_gt|' + s_][0]):<4} "
+          f"median short side={float(sw['short_side_px|' + s_][0]):.1f}px")
+# axis=None makes the sweep and the stock eval the same population, which is the
+# only case where the curve is required to land on COCO's own AP50/AP75
+sw0 = SC.iou_sweep(GT_JSON, P_GOOD, axis=None)
+_j = int(np.argmin(np.abs(sw0["iou_thrs"] - 0.5)))
+# TWO anchors, because they are two different numbers and one used to ship under the other's
+# name: "coco_*" is macro COCO at EVERY use_cats (what a reader will quote), "class_agnostic_*"
+# is the class-blind pair, and the curve -- drawn at `use_cats` -- lands on the MATCHING one.
+assert abs(float(sw0["coco_ap50"][0]) - res.metrics["AP50"]) < 1e-9, \
+    "coco_ap50 must be COCO's macro AP50 even at use_cats=False"
+assert abs(float(sw0["coco_ap75"][0]) - res.metrics["AP75"]) < 1e-9
+assert abs(float(sw0["class_agnostic_ap50"][0]) - hv["class_agnostic"].ap50) < 1e-9
+assert abs(sw0["all"][_j] - float(sw0["class_agnostic_ap50"][0])) < 1e-9, \
+    "at use_cats=False the curve is anchored on the class-agnostic AP50"
+sw0c = SC.iou_sweep(GT_JSON, P_GOOD, axis=None, use_cats=True)
+assert abs(sw0c["all"][_j] - float(sw0c["coco_ap50"][0])) < 1e-9, \
+    "at use_cats=True the curve must land on COCO's own AP50"
+assert np.allclose(SC.iou_sweep(GT_JSON, P_GOOD, iou_thrs=[0.25, 0.5, 0.75],
+                                axis="log_aspect", percentiles=(50,))["iou_thrs"],
+                   [0.25, 0.5, 0.75])
+print("iou_sweep monotone in tau and anchored on stock COCO AP50")
+
+# --- the private-API surgery must guard ITSELF on the strides report.py never exercises:
+# A>1 (stratified areaRng), area_idx != 0, useCats=0 (K collapses to 1), and the pooled
+# reduction, which bypasses accumulate() entirely
+_rngs, _lbls = SC._strata(vc, "min_side_rel")
+_ev_str = SC.build_eval(GT_JSON, P_GOOD, use_cats=False, surrogate="min_side_rel",
+                        area_rng=_rngs, area_lbl=_lbls)
+_reps2, _k2 = SC.bootstrap_variant(_ev_str, orders[:5], area_idx=2, return_classes=True)
+assert _reps2.shape == _k2.shape == (5,) and (_k2 == 1).all(), "useCats=0 collapses K to 1"
+_shape_rejected = False
+try:
+    SC.bootstrap_variant(_ev_macro, orders[:, :-1])
+except ValueError:
+    _shape_rejected = True
+assert _shape_rejected, "an order built for a different image set must be rejected, not scored"
+# and the guard has to actually fire. Perturb the point estimate the surgery is checked
+# against: identity resampling must then disagree with it and raise.
+_ev_lie = SC.build_eval(GT_JSON, P_GOOD)
+_ev_lie.eval["precision"] = _ev_lie.eval["precision"] * 0.5
+_guard_fired = False
+try:
+    SC.bootstrap_variant(_ev_lie, np.arange(_n_img)[None, :])
+except AssertionError:
+    _guard_fired = True
+assert _guard_fired, "the identity guard must fire when the surgery and the point estimate disagree"
+print("bootstrap_variant guards its own strides (A>1, area_idx=2, useCats=0, pooled) and "
+      "rejects unpaired orders")
+
+# --- rankings: the table that decides whether any of this earns publication
+variant_scores, replicates = {}, {}
+for _sys, _P in (("jittered-GT", P_GOOD), ("RF-DETR", P_BAD)):
+    for _vk, _v in SC.headline_variants(GT_JSON, _P, maps.names, boot_orders=orders).items():
+        variant_scores.setdefault(f"{_vk}_ap50", {})[_sys] = _v.ap50
+        replicates.setdefault(f"{_vk}_ap50", {})[_sys] = _v._replicates
+rk = SC.collect_rankings(variant_scores)
+for _v, _r in rk.items():
+    assert _r["order"][0] == "jittered-GT", f"{_v}: the better model must rank first ({_r['order']})"
+    assert _r["rank"] == {"jittered-GT": 1, "RF-DETR": 2}, (_v, _r["rank"])
+_nan_rk = SC.collect_rankings({"x": {"a": float("nan"), "b": 0.1}})["x"]
+assert _nan_rk["order"] == ["b"] and _nan_rk["unscorable"] == ["a"], \
+    f"a nan score is unscorable, not worst-ranked: {_nan_rk}"
+
+tau = SC.kendall_tau_vs_reference(variant_scores, "macro_ap50")
+assert set(tau) == set(variant_scores)
+assert all(np.isnan(t) for t in tau.values()), \
+    "2 systems is below the >=3 gate -- tau must be nan, not a fabricated 1.0"
+_many = {v: {f"s{i}": x for i, x in enumerate((0.5, 0.4, 0.3, 0.2))}
+         for v in ("macro_ap50", "pooled_ap50")}
+_many["pooled_ap50"]["s1"] = 0.9                      # a genuine re-ranking
+_tm = SC.kendall_tau_vs_reference(_many, "macro_ap50")
+assert abs(_tm["macro_ap50"] - 1.0) < 1e-12, "a variant against itself is tau=1"
+assert _tm["pooled_ap50"] < 1.0, _tm
+print(f"kendall tau: self=1.0, detects a re-ranking at tau={_tm['pooled_ap50']:.3f}, "
+      "nan below 3 systems")
+
+flip = SC.sign_flip_fraction(replicates, "jittered-GT", "RF-DETR")
+assert set(flip) == set(replicates) and all(0.0 <= f <= 1.0 for f in flip.values()), flip
+assert SC.sign_flip_fraction(replicates, "jittered-GT", "absent") == {}, \
+    "a system missing from the replicates must be skipped, not compared against None"
+print("sign_flip_fraction:", {k: round(v, 3) for k, v in flip.items()})
+
+rank_path = SC.write_rankings(runs_dir, variant_scores, replicates, boot_orders=orders, seed=0)
+assert rank_path.name == "rankings.json" and rank_path.exists()
+rank_payload = json.loads(rank_path.read_text())
+assert set(rank_payload) >= {"reference", "systems", "n_systems", "pairs", "point_scores",
+                             "rankings", "kendall_tau_vs_reference", "decision_rule",
+                             "decision_rule_applicable", "decision_rule_status", "bootstrap"}
+assert rank_payload["systems"] == ["RF-DETR", "jittered-GT"]
+assert "RF-DETR|jittered-GT" in rank_payload["pairs"]
+assert set(rank_payload["pairs"]["RF-DETR|jittered-GT"]) == {"flip", "unresolved", "not_computed"}
+# the rule needs >= 12 systems. With 2, tau_b is a coin flip, and printing it next to the rule
+# without saying so reads as though the pre-registered test had been run and passed or failed.
+assert rank_payload["decision_rule_applicable"] is False
+assert rank_payload["decision_rule_status"].startswith("NOT EVALUATED"), rank_payload["decision_rule_status"]
+assert str(SC.MIN_SYSTEMS_FOR_RULE) in rank_payload["decision_rule_status"]
+# and the replicates carry the evidence that they were PAIRED, not merely equinumerous
+_bp = rank_payload["bootstrap"]
+assert _bp["seed"] == 0 and _bp["n_boot"] == 25 and _bp["n_images"] == _n_img
+assert _bp["orders_sha1"] == SC.orders_provenance(orders, seed=0)["orders_sha1"]
+assert rank_payload["unresolved_band"] == list(SC.UNRESOLVED_BAND)
+# the pre-registered rule has to travel with the numbers it judges, or it is not
+# pre-registered -- it is a sentence somebody can quietly drop later
+assert "0.9" in rank_payload["decision_rule"] and "BENCHMARK.md" in rank_payload["decision_rule"]
+json.dumps(rank_payload)                              # must stay JSON-safe
+_no_reps = json.loads(SC.write_rankings(runs_dir, variant_scores).read_text())["pairs"]["RF-DETR|jittered-GT"]
+assert _no_reps["flip"] == {}, "with no replicates the flip fractions must be empty, not invented"
+assert _no_reps["not_computed"] == sorted(variant_scores), \
+    "an empty flip dict must be labelled 'never computed', not read as 'resolved everywhere'"
+print("write_rankings ->", rank_path.name, "| carries the pre-registered decision rule")
+assert SC.UNDERPOWERED == 25, "the underpowered gate must stay aligned with cdlab.report"
+print("smallclass ok")
+
 print("\nALL SMOKE TESTS PASSED")
