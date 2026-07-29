@@ -1,0 +1,230 @@
+{
+  "dataset_dir": "/Users/Apple/Desktop/Projects/my-agent/car-damage-lab/data/cardamage-v1-coco",
+  "version": 1,
+  "splits": {
+    "train": {
+      "images": "/Users/Apple/Desktop/Projects/my-agent/car-damage-lab/data/cardamage-v1-coco/train",
+      "annotations": "/Users/Apple/Desktop/Projects/my-agent/car-damage-lab/data/cardamage-v1-coco/train/_annotations.coco.json"
+    },
+    "valid": {
+      "images": "/Users/Apple/Desktop/Projects/my-agent/car-damage-lab/data/cardamage-v1-coco/valid",
+      "annotations": "/Users/Apple/Desktop/Projects/my-agent/car-damage-lab/data/cardamage-v1-coco/valid/_annotations.coco.json"
+    },
+    "test": {
+      "images": "/Users/Apple/Desktop/Projects/my-agent/car-damage-lab/data/cardamage-v1-coco/test",
+      "annotations": "/Users/Apple/Desktop/Projects/my-agent/car-damage-lab/data/cardamage-v1-coco/test/_annotations.coco.json"
+    }
+  },
+  "class_names": [
+    "Front-Windscreen-Damage",
+    "Headlight-Damage",
+    "Major-Rear-Bumper-Dent",
+    "Rear-windscreen-Damage",
+    "RunningBoard-Dent",
+    "Sidemirror-Damage",
+    "Signlight-Damage",
+    "Taillight-Damage",
+    "bonnet-dent",
+    "doorouter-dent",
+    "doorouter-scratch",
+    "fender-dent",
+    "front-bumper-dent",
+    "front-bumper-scratch",
+    "medium-Bodypanel-Dent",
+    "paint-chip",
+    "paint-trace",
+    "pillar-dent",
+    "quaterpanel-dent",
+    "rear-bumper-dent",
+    "rear-bumper-scratch",
+    "roof-dent"
+  ],
+  "cat_to_contiguous": {
+    "1": 0,
+    "2": 1,
+    "3": 2,
+    "4": 3,
+    "5": 4,
+    "6": 5,
+    "7": 6,
+    "8": 7,
+    "9": 8,
+    "10": 9,
+    "11": 10,
+    "12": 11,
+    "13": 12,
+    "14": 13,
+    "15": 14,
+    "16": 15,
+    "17": 16,
+    "18": 17,
+    "19": 18,
+    "20": 19,
+    "21": 20,
+    "22": 21
+  },
+  "contiguous_to_cat": {
+    "0": 1,
+    "1": 2,
+    "2": 3,
+    "3": 4,
+    "4": 5,
+    "5": 6,
+    "6": 7,
+    "7": 8,
+    "8": 9,
+    "9": 10,
+    "10": 11,
+    "11": 12,
+    "12": 13,
+    "13": 14,
+    "14": 15,
+    "15": 16,
+    "16": 17,
+    "17": 18,
+    "18": 19,
+    "19": 20,
+    "20": 21,
+    "21": 22
+  },
+  "num_classes": 22,
+  "short_side": 640,
+  "max_size": 1024,
+  "batch_size": 4,
+  "stats": {
+    "train": {
+      "small": 26,
+      "medium": 588,
+      "large": 21392
+    },
+    "valid": {
+      "small": 1,
+      "medium": 15,
+      "large": 1096
+    },
+    "train_per_class": {
+      "front-bumper-dent": 4025,
+      "doorouter-dent": 3158,
+      "bonnet-dent": 2235,
+      "rear-bumper-dent": 2141,
+      "fender-dent": 2020,
+      "quaterpanel-dent": 1696,
+      "Headlight-Damage": 1157,
+      "Taillight-Damage": 996,
+      "Rear-windscreen-Damage": 935,
+      "roof-dent": 934,
+      "RunningBoard-Dent": 782,
+      "Sidemirror-Damage": 750,
+      "Front-Windscreen-Damage": 574,
+      "Signlight-Damage": 237,
+      "pillar-dent": 179,
+      "paint-chip": 72,
+      "paint-trace": 42,
+      "front-bumper-scratch": 22,
+      "rear-bumper-scratch": 20,
+      "medium-Bodypanel-Dent": 14,
+      "doorouter-scratch": 9,
+      "Major-Rear-Bumper-Dent": 8
+    },
+    "valid_per_class": {
+      "front-bumper-dent": 205,
+      "doorouter-dent": 164,
+      "rear-bumper-dent": 123,
+      "bonnet-dent": 102,
+      "quaterpanel-dent": 93,
+      "fender-dent": 81,
+      "Rear-windscreen-Damage": 57,
+      "RunningBoard-Dent": 55,
+      "Headlight-Damage": 54,
+      "roof-dent": 45,
+      "Taillight-Damage": 43,
+      "Sidemirror-Damage": 33,
+      "Front-Windscreen-Damage": 22,
+      "Signlight-Damage": 14,
+      "pillar-dent": 10,
+      "paint-chip": 7,
+      "paint-trace": 4
+    }
+  },
+  "metric_choice": {
+    "power_gate_halfwidth": 0.1,
+    "cut_percentiles": [
+      25,
+      50,
+      75
+    ],
+    "cuts": {
+      "min_side_rel": [
+        0.2771484375,
+        0.41328125,
+        0.5671875
+      ],
+      "log_aspect": [
+        0.22663719664253934,
+        0.5427154065192356,
+        0.9429453106102126
+      ]
+    },
+    "uniform_image_size": true,
+    "bucket_migration_under_resize": 0.0,
+    "thin_fraction": 0.22841726618705036,
+    "semantic_parents": {
+      "glass": [
+        "Front-Windscreen-Damage",
+        "Rear-windscreen-Damage"
+      ],
+      "lamp": [
+        "Headlight-Damage",
+        "Signlight-Damage",
+        "Taillight-Damage"
+      ],
+      "dent": [
+        "Major-Rear-Bumper-Dent",
+        "RunningBoard-Dent",
+        "bonnet-dent",
+        "doorouter-dent",
+        "fender-dent",
+        "front-bumper-dent",
+        "medium-Bodypanel-Dent",
+        "pillar-dent",
+        "quaterpanel-dent",
+        "rear-bumper-dent",
+        "roof-dent"
+      ],
+      "other_damage": [
+        "Sidemirror-Damage"
+      ],
+      "scratch": [
+        "doorouter-scratch",
+        "front-bumper-scratch",
+        "rear-bumper-scratch"
+      ],
+      "crack": [
+        "paint-chip"
+      ],
+      "paint": [
+        "paint-trace"
+      ]
+    },
+    "unrankable_classes": [
+      "Front-Windscreen-Damage",
+      "Headlight-Damage",
+      "Major-Rear-Bumper-Dent",
+      "Rear-windscreen-Damage",
+      "RunningBoard-Dent",
+      "Sidemirror-Damage",
+      "Signlight-Damage",
+      "Taillight-Damage",
+      "doorouter-scratch",
+      "fender-dent",
+      "front-bumper-scratch",
+      "medium-Bodypanel-Dent",
+      "paint-chip",
+      "paint-trace",
+      "pillar-dent",
+      "rear-bumper-scratch",
+      "roof-dent"
+    ]
+  },
+  "dataset_key": "curacel-v1"
+}

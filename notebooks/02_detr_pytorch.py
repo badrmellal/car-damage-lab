@@ -82,11 +82,29 @@ print(len(train_ds), "train /", len(val_ds), "val")
 # %%
 from transformers import DetrForObjectDetection, DetrConfig
 
+# attn_implementation="eager" is REQUIRED here, and it is not optional cosmetics.
+# transformers defaults to SDPA (torch scaled_dot_product_attention), which is
+# faster but fuses the softmax and never materialises the attention matrix. With
+# SDPA, `output_attentions=True` prints a warning and then returns an EMPTY
+# tuple -- so `out.cross_attentions[-1]` raises `IndexError: tuple index out of
+# range`, several cells later, far from the cause. Sections 9 and 10 of this
+# notebook are entirely about those attention maps.
+#
+# Set ATTN to None to get the faster default once you no longer need the maps
+# (training is ~10-20% quicker); every attention cell will then be skipped
+# loudly rather than crashing.
+ATTN = "eager"
+
 model = DetrForObjectDetection.from_pretrained(
     "facebook/detr-resnet-50",
     num_labels=NUM_CLASSES,
     ignore_mismatched_sizes=True,
+    **({"attn_implementation": ATTN} if ATTN else {}),
 ).to(DEVICE)
+
+HAS_ATTN = model.config._attn_implementation == "eager"
+print(f"attention implementation: {model.config._attn_implementation} "
+      f"-> attention maps {'available' if HAS_ATTN else 'NOT available'}")
 
 conf: DetrConfig = model.config
 print(f"d_model={conf.d_model}  queries={conf.num_queries}  "
@@ -134,12 +152,16 @@ pixel_values, pixel_mask = pixel_values.to(DEVICE), pixel_mask.to(DEVICE)
 model.eval()
 with torch.inference_mode():
     out = model(pixel_values=pixel_values, pixel_mask=pixel_mask,
-                output_attentions=True, output_hidden_states=True)
+                output_attentions=HAS_ATTN, output_hidden_states=True)
 
 print("logits    ", tuple(out.logits.shape), " <- [B, queries, NUM_CLASSES+1], last index = no-object")
 print("pred_boxes", tuple(out.pred_boxes.shape), " <- cxcywh, normalised to [0,1]")
-print("cross_attentions:", len(out.cross_attentions), "decoder layers, each",
-      tuple(out.cross_attentions[-1].shape), " <- [B, heads, queries, H*W]")
+if out.cross_attentions:
+    print("cross_attentions:", len(out.cross_attentions), "decoder layers, each",
+          tuple(out.cross_attentions[-1].shape), " <- [B, heads, queries, H*W]")
+else:
+    print("cross_attentions: EMPTY -- SDPA fuses the softmax and never builds the "
+          "attention matrix. Reload with attn_implementation='eager' (see the cell above).")
 
 probs = out.logits.softmax(-1)[0]
 no_obj = probs.argmax(-1).eq(NUM_CLASSES).sum().item()
@@ -596,8 +618,18 @@ pv, pm, tg = next(iter(val_loader))
 with torch.inference_mode():
     o = model(pixel_values=pv.to(DEVICE), pixel_mask=pm.to(DEVICE), output_attentions=True)
 h_handle.remove()
+
+assert o.cross_attentions, (
+    "cross_attentions is empty: this model was loaded with SDPA attention, which "
+    "never materialises the attention matrix. Re-run the model-loading cell with "
+    "ATTN = 'eager'."
+)
 fh, fw = feat_shape["hw"]
 print("encoder feature grid:", (fh, fw), "from input", tuple(pv.shape[-2:]))
+assert fh * fw == o.cross_attentions[-1].shape[-1], (
+    f"feature grid {fh}x{fw}={fh*fw} does not match the attention width "
+    f"{o.cross_attentions[-1].shape[-1]} -- the reshape below would silently scramble the map"
+)
 
 b = 0
 sizes = [t["size"].tolist() for t in tg]
@@ -663,9 +695,14 @@ print(f"{active}/{conf.num_queries} query slots ever fire on this dataset. "
 # without editing it. Useful far beyond this notebook.
 
 # %%
+# transformers moved this: in 4.x the backbone was a DetrConvModel wrapping a
+# `.conv_encoder`; in 5.x `model.model.backbone` IS the DetrConvEncoder. Resolve
+# it rather than hard-coding either path.
+conv_encoder = getattr(model.model.backbone, "conv_encoder", model.model.backbone)
+
 grabbed = {}
 handles = [
-    model.model.backbone.conv_encoder.register_forward_hook(
+    conv_encoder.register_forward_hook(
         lambda m, i, o: grabbed.update(backbone=o)),
     model.model.input_projection.register_forward_hook(
         lambda m, i, o: grabbed.update(projected=o.detach())),

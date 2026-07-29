@@ -213,6 +213,47 @@ print(f"{'total':<12}{float(mine_total):>12.6f}{float(hf.loss):>14.6f}{dt:>12.2e
 assert worst < 1e-4 and dt < 1e-4, f"loss reimplementation disagrees with HF (max delta {max(worst, dt):.2e})"
 print("MATCHER + LOSS MATCH HUGGINGFACE")
 
+# --- 5b. notebook 02's introspection paths, which transformers keeps moving ---
+# Two real breakages this guards against:
+#   * SDPA attention (the default) fuses the softmax and returns an EMPTY
+#     cross_attentions tuple, so notebook 02 sections 9-10 die on IndexError.
+#   * transformers 5.x dropped the DetrConvModel wrapper, so
+#     `backbone.conv_encoder` no longer exists.
+eager = DetrForObjectDetection.from_pretrained(
+    "facebook/detr-resnet-50", num_labels=maps.num_classes,
+    ignore_mismatched_sizes=True, attn_implementation="eager").eval()
+assert eager.config._attn_implementation == "eager"
+
+grab = {}
+conv_encoder = getattr(eager.model.backbone, "conv_encoder", eager.model.backbone)
+hs = [eager.model.input_projection.register_forward_hook(
+          lambda m, i, o: grab.update(hw=o.shape[-2:], proj=o.detach())),
+      conv_encoder.register_forward_hook(lambda m, i, o: grab.update(bb=o))]
+with torch.inference_mode():
+    oa = eager(pixel_values=pv[:1], pixel_mask=pm[:1], output_attentions=True)
+for h in hs:
+    h.remove()
+
+assert oa.cross_attentions, "eager attention returned no cross_attentions"
+assert len(oa.cross_attentions) == eager.config.decoder_layers
+fh, fw = int(grab["hw"][0]), int(grab["hw"][1])
+assert fh * fw == oa.cross_attentions[-1].shape[-1], \
+    f"feature grid {fh}x{fw} != attention width {oa.cross_attentions[-1].shape[-1]}"
+assert grab["proj"].shape[1] == eager.config.d_model
+print(f"attention introspection ok: {len(oa.cross_attentions)} decoder layers, "
+      f"grid {fh}x{fw} matches attention width {fh*fw}")
+
+# and the failure mode itself: default attention must NOT silently look fine
+default = DetrForObjectDetection.from_pretrained(
+    "facebook/detr-resnet-50", num_labels=maps.num_classes, ignore_mismatched_sizes=True).eval()
+with torch.inference_mode():
+    od = default(pixel_values=pv[:1], pixel_mask=pm[:1], output_attentions=True)
+if default.config._attn_implementation != "eager":
+    assert not od.cross_attentions, "expected the default impl to drop attentions"
+    print(f"confirmed: default impl '{default.config._attn_implementation}' returns "
+          "an empty cross_attentions tuple -- notebook 02 must load with eager")
+del eager, default
+
 # --- 6. eval harness -------------------------------------------------------
 vc = C.load_coco(splits["valid"]["annotations"])
 acc = E.DetectionAccumulator(maps.contiguous_to_cat)
