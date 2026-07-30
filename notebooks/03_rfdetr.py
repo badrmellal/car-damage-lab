@@ -115,9 +115,17 @@ for name, p in inspect.signature(ModelCls.train).parameters.items():
 # * **the same train/valid split.** Same directories, same images.
 # * **the same evaluation code.** Ours, not the package's.
 #
-# Note that RF-DETR square-resizes while DETR resizes the short side and keeps
-# aspect ratio. That difference is real and unavoidable between these
-# architectures - state it in your write-up rather than pretending it away.
+# RF-DETR square-resizes while DETR resizes the short side and preserves aspect
+# ratio, and an earlier version of this cell called that difference "real and
+# unavoidable". On THIS export it is neither. The dataset is uniformly 640x640 --
+# exactly one distinct (width, height) in all three splits -- so DETR's
+# aspect-preserving resize has no aspect to change: 640->616 is one isotropic
+# 0.9625 factor on both axes. Square in, square out, for both models. With
+# `short_side = 616 = 11 x 56` the two are fed byte-shape-identical 616x616
+# tensors and the pixel-count gap is exactly zero, so input geometry is a
+# CONTROLLED variable here, not a confound to disclose. (The general claim
+# survives for a variable-resolution export -- it just is not a claim about this
+# dataset.) See BENCHMARK.md section 4.
 
 # %%
 RESOLUTION = int(round(cfg["short_side"] / 56)) * 56
@@ -264,7 +272,14 @@ def load_result(path):
 
 detr_metrics = load_result(ROOT / "runs" / "detr" / "metrics.json")
 
-fig, ax = plt.subplots(figsize=(8, 3.6))
+# The COCO triple is plotted because a reader expects it, and immediately marked
+# as unquotable, because on this GT it is not a size measurement. Support comes
+# from the size buckets notebook 01 froze into config.json, so the annotation is
+# read off the data rather than typed in.
+BUCKET_N = cfg.get("stats", {}).get("valid", {})
+UNESTIMABLE = {k: BUCKET_N.get(b) for k, b in (("APs", "small"), ("APm", "medium"))}
+
+fig, ax = plt.subplots(figsize=(8.6, 3.9))
 metrics = ["AP", "AP50", "AP75", "APs", "APm", "APl"]
 x = np.arange(len(metrics))
 for i, (name, m) in enumerate([("DETR-R50", detr_metrics["metrics"]),
@@ -272,18 +287,44 @@ for i, (name, m) in enumerate([("DETR-R50", detr_metrics["metrics"]),
     bars = ax.bar(x + (i - 0.5) * 0.38, [m[k] for k in metrics], 0.38,
                   label=name, color=V.class_color(i))
     ax.bar_label(bars, fmt="%.3f", fontsize=6)
+for j, k in enumerate(metrics):
+    n = UNESTIMABLE.get(k)
+    if n is None:
+        continue
+    ax.axvspan(j - 0.5, j + 0.5, color="#C44E52", alpha=0.10, zorder=0)
+    ax.text(j, ax.get_ylim()[1], f"n={n} GT\nNOT ESTIMABLE", fontsize=6.5,
+            color="#C44E52", ha="center", va="top")
 ax.set_xticks(x); ax.set_xticklabels(metrics); ax.legend(); ax.grid(axis="y", alpha=0.25)
-ax.set_title("identical val split, identical eval code")
+ax.set_title("identical val split, identical eval code  --  shaded columns are unquotable here")
 plt.tight_layout(); plt.show()
 
+print(f"val size buckets: {BUCKET_N} -> APs/APm rest on {UNESTIMABLE['APs']} and "
+      f"{UNESTIMABLE['APm']} boxes; APl is the AP again. Do not rank the models on the shaded "
+      "columns, and do not average over them -- use 01b's percentile strata instead.")
+
 # %%
-fig, ax = plt.subplots(figsize=(8, 3.4))
+fig, ax = plt.subplots(figsize=(9, 3.8))
 x = np.arange(NUM_CLASSES)
 ax.bar(x - 0.2, detr_metrics["per_class_ap50"], 0.4, label="DETR-R50", color=V.class_color(0))
 ax.bar(x + 0.2, rfdetr_res.per_class_ap50, 0.4, label="RF-DETR", color=V.class_color(1))
-ax.set_xticks(x); ax.set_xticklabels(CLASS_NAMES, rotation=30, ha="right", fontsize=8)
-ax.set_ylabel("AP50"); ax.legend(); ax.set_title("per-class AP50")
+# Support goes in the tick label, not a caption. A per-class bar pair without it
+# invites ranking two models on a class with 8 training boxes -- which is the
+# single easiest way to read noise as an architecture difference on this dataset.
+_val_n = cfg.get("stats", {}).get("valid_per_class", {})
+_train_n = cfg.get("stats", {}).get("train_per_class", {})
+ax.set_xticks(x)
+ax.set_xticklabels([f"{c}\ntrain {_train_n.get(c, '?')} / val {_val_n.get(c, '?')}"
+                    for c in CLASS_NAMES], rotation=45, ha="right", fontsize=6.5)
+ax.set_ylabel("AP50"); ax.legend()
+ax.set_title("per-class AP50, with the support each cell is estimated from")
 plt.tight_layout(); plt.show()
+
+_thin = [c for c in CLASS_NAMES if _val_n.get(c, 0) < 25]
+if _thin:
+    print(f"{len(_thin)}/{NUM_CLASSES} classes have under 25 val instances "
+          f"({', '.join(_thin)}). cdlab.report flags these UNDERPOWERED and notebook 01b measured "
+          "the interval: at n=25 the 95% CI on that class's AP50 is roughly +/-0.15-0.25, so a gap "
+          "between the two bars there is not a result. Macro AP averages them in at equal weight.")
 
 # %% [markdown]
 # ## 8. Latency, same protocol
@@ -344,9 +385,20 @@ for img_id in disagree:
 # Write down, before moving to YOLO26:
 #
 # * headline `AP50` for each model, and the gap;
-# * which classes drive the gap (the per-class chart);
-# * `APs` vs `APl` - if RF-DETR wins mostly on small objects, that is its
-#   multi-scale attention, and it will hold up on your real data;
+# * which classes drive the gap (the per-class chart), read **against each
+#   class's support**. This is where the gap on this dataset lives: 22 classes
+#   under a 503x imbalance, nine of them under 250 train instances. A model that
+#   wins by 3 points of macro AP because one 8-instance class went from 0.0 to
+#   0.4 has not won anything you can ship;
+# * whether the gap survives on the **class-agnostic and pooled** numbers
+#   (`cdlab.smallclass.headline_variants`), which are the two headline metrics
+#   notebook 01b entitled you to. Macro AP50 is third for a measured reason;
+# * **not** `APs` vs `APl`. The multi-scale-attention story is a real mechanism
+#   and it is untestable here: valid holds **1** COCO-small and **15**
+#   COCO-medium boxes against 1,096 large, so `APs` is a 1-box statistic and
+#   `APl` is the AP under another name. If you want the size/shape axis, use the
+#   percentile strata on `min_side` and `log_aspect` frozen into
+#   `runs/config.json` by 01b, each of which holds ~278 boxes;
 # * latency at the same resolution on the same device.
 #
 # Next: **04_yolo26** - the anchor-free, NMS-free convolutional counterpoint,

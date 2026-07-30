@@ -1,8 +1,9 @@
 """Fractional training subsets, and the data-efficiency curve they produce.
 
-Why this file exists: on a ~1-2k image dataset the headline table answers
-"which model scores highest", which is the question nobody is actually paying
-for. The question a business asks is "should I pay to label 2000 more images",
+Why this file exists: on a fixed export -- 15,166 train / 773 valid / 387 test
+images here -- the headline table answers "which model scores highest", which is
+the question nobody is actually paying for. The business question is "should I
+pay to label 2000 more images",
 and the only honest way to answer it is to train the same recipe on 10 / 25 /
 50 / 100% of the train split and look at where the curve bends. It also
 separates architecture from pretraining: a model that is already at 90% of its

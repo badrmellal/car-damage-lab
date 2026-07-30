@@ -862,9 +862,11 @@ def per_class_table(
 ) -> str:
     """Per-class AP50, one column per model, with val support counts.
 
-    A class with 6 instances weighs the same as one with 800 inside COCO mAP.
-    Marking the thin classes UNDERPOWERED is what stops a reader treating a
-    rare-class coin flip as a model difference (BENCHMARK.md section 3.4).
+    A class with 8 instances weighs the same as one with 205 inside COCO mAP
+    (those are this export's train tail and valid maximum; the "800" an earlier
+    revision quoted was a train count in a sentence about val support).
+    Marking the low-support classes UNDERPOWERED is what stops a reader treating
+    a rare-class coin flip as a model difference (BENCHMARK.md section 3.4).
 
     Rows are keyed by CLASS NAME, never by position. Aligning per-class AP by
     index into whichever run happens to have the longest `class_names` list

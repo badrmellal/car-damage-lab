@@ -88,8 +88,8 @@
     "21": 22
   },
   "num_classes": 22,
-  "short_side": 480,
-  "max_size": 768,
+  "short_side": 616,
+  "max_size": 1024,
   "batch_size": 4,
   "stats": {
     "train": {
@@ -154,10 +154,10 @@
       75
     ],
     "cuts": {
-      "min_side_rel": [
-        0.2771484375,
-        0.41328125,
-        0.5671875
+      "min_side": [
+        177.375,
+        264.5,
+        363.0
       ],
       "log_aspect": [
         0.22663719664253934,
@@ -165,8 +165,17 @@
         0.9429453106102126
       ]
     },
+    "native_image_size": [
+      640,
+      640
+    ],
     "uniform_image_size": true,
-    "bucket_migration_under_resize": 0.0,
+    "protocol_resize_factor": 0.9625,
+    "coco_bucket_counts": {
+      "small": 1,
+      "medium": 15,
+      "large": 1096
+    },
     "thin_fraction": 0.22841726618705036,
     "semantic_parents": {
       "glass": [

@@ -188,6 +188,15 @@ class LiveLoss:
     history: dict[str, list[tuple[int, float]]] = field(default_factory=dict)
     _ema: dict[str, float] = field(default_factory=dict)
     step: int = 0
+    # Lines that must survive the next redraw. `draw()` calls clear_output, so a
+    # plain print() from the training loop is erased by the next in-epoch redraw
+    # -- which is how a 13h run showed no epoch log at all while it died in swap.
+    notes: list[str] = field(default_factory=list)
+
+    def note(self, line: str) -> None:
+        """Log a line that persists across redraws (epoch summaries, warnings)."""
+        self.notes.append(line)
+        print(line, flush=True)
 
     def log(self, **kwargs):
         self.step += 1
@@ -217,11 +226,11 @@ class LiveLoss:
             ax.grid(alpha=0.25)
             if vk in self.history:
                 ax.legend(fontsize=7)
-        for vk in val_keys:
-            if vk[4:] not in keys:  # orphan val series
-                pass
         fig.tight_layout()
         plt.show()
+        plt.close(fig)          # or the figure objects accumulate for the whole run
+        for line in self.notes:  # replay the persistent log clear_output just wiped
+            print(line)
 
     def log_val(self, step: int | None = None, **kwargs):
         s = self.step if step is None else step

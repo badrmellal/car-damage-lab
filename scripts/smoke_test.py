@@ -778,6 +778,35 @@ assert len(_cut_sv) < len(_all_sv) and _all_sv.max() > 15.0 > _cut_sv.max(), \
 print(f"cut population excludes iscrowd/degenerate GT: {len(_cut_sv)}/{len(_all_sv)} boxes, "
       f"max |log2(w/h)| {_all_sv.max():.1f} -> {_cut_sv.max():.1f}")
 
+# The real export is uniformly 640x640 (train 15166 / valid 773 / test 387), where min_side_rel
+# is exactly min_side/640: identical strata, identical n_gt, identical AP, different labels. The
+# axis stays because it is right on a variable-resolution export, but a silent no-op is worse
+# than a warning -- so the warning is asserted here, on both paths that can reach it. The
+# synthetic split above deliberately varies image size, which is why it is not degenerate there.
+_uni = json.loads(Path(GT_JSON).read_text())
+for _im in _uni["images"]:
+    _im["width"], _im["height"] = 640, 640
+_UNI_JSON = root / "uniform_640_gt.json"
+_UNI_JSON.write_text(json.dumps(_uni))
+_uni_coco = C.load_coco(_UNI_JSON)
+with warnings.catch_warnings(record=True) as _w:
+    warnings.simplefilter("always")
+    _sv_rel, _sv_abs = SC.surrogate_values(_uni_coco, "min_side_rel"), SC.surrogate_values(_uni_coco, "min_side")
+    _r_rel, _l_rel = SC._strata(_uni_coco, "min_side_rel")
+    _r_abs, _l_abs = SC._strata(_uni_coco, "min_side")
+    SC.build_eval(_UNI_JSON, P_GOOD, use_cats=False, surrogate="min_side_rel",
+                  area_rng=_r_rel, area_lbl=_l_rel)
+_degen = [x for x in _w if "CONSTANT at one image size" in str(x.message)]
+assert len(_degen) >= 2, \
+    f"a degenerate relative axis must warn on surrogate_values AND build_eval, got {len(_degen)}"
+assert np.array_equal(_sv_rel, _sv_abs / 640.0), "min_side_rel is min_side/640 at one image size"
+_assign = lambda rngs, vals: np.array([next(i for i, (lo, hi) in enumerate(rngs) if lo <= v <= hi)
+                                       for v in vals])
+assert np.array_equal(_assign(_r_rel, _sv_rel), _assign(_r_abs, _sv_abs)) and _l_rel != _l_abs, \
+    "at one image size the relative axis must partition the GT exactly as min_side does"
+print(f"uniform-640 GT: min_side_rel warns twice and reproduces min_side's strata box-for-box "
+      f"({np.bincount(_assign(_r_abs, _sv_abs)).tolist()})")
+
 st = SC.stratified_ap(GT_JSON, P_GOOD, axis="min_side_rel", boot_orders=orders[:5])
 _pct = [k for k in st if not k.startswith("coco_")]
 _coco = [k for k in st if k.startswith("coco_")]
@@ -938,6 +967,20 @@ assert _no_reps["not_computed"] == sorted(variant_scores), \
     "an empty flip dict must be labelled 'never computed', not read as 'resolved everywhere'"
 print("write_rankings ->", rank_path.name, "| carries the pre-registered decision rule")
 assert SC.UNDERPOWERED == 25, "the underpowered gate must stay aligned with cdlab.report"
+# the three IoU tolerance geometries, pinned. BENCHMARK.md quotes all three and an
+# earlier revision conflated shrink with grow; these asserts stop that recurring.
+import numpy as _np
+_s = 324.0
+_translate = SC.edge_tolerance_px(_np.array([0.75, 0.5]), _s)
+_shrink = _s * (1 - _np.sqrt([0.75, 0.5])) / 2
+_grow = _s * (1 / _np.sqrt([0.75, 0.5]) - 1) / 2
+assert _np.allclose(_translate, [46.29, 108.0], atol=0.5), _translate
+assert _np.allclose(_shrink, [21.7, 47.4], atol=0.5), _shrink
+assert _np.allclose(_grow, [25.1, 67.1], atol=0.5), _grow
+assert _shrink[0] < _grow[0] < _translate[0], "tolerance ordering broke"
+print(f"IoU tolerance on a {_s:.0f}px box @0.75: translate {_translate[0]:.0f} / "
+      f"shrink {_shrink[0]:.0f} / grow {_grow[0]:.0f} px -- all three distinct, as documented")
+
 print("smallclass ok")
 
 print("\nALL SMOKE TESTS PASSED")

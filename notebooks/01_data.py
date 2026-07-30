@@ -114,19 +114,54 @@ for name in ("train", "valid"):
     print(f"--- {name} ---")
     print("  clean" if not problems else "\n".join("  ! " + p for p in problems))
 
+# `integrity_report` says "14 boxes with width or height <= 1px" on train and
+# leaves it there. Which annotations they are turns out to matter more than the
+# count, so name them: they are 1x1 px (not zero-width), and ALL FOURTEEN belong to
+# `medium-Bodypanel-Dent`, whose entire train support is 14. `CocoDetection` guard 3
+# drops every one, and the class has 0 valid and 0 test boxes, so it is not a
+# low-support class -- it has no usable box anywhere and can never receive a
+# gradient or be scored. `build_label_maps` still keeps it (it counts json
+# annotations, not post-guard boxes), so the label space is 22 wide while only 21
+# classes are learnable. Do not read its AP as a low score; read it as absent.
+_degen = {}
+for _cid, _n in [(a["category_id"], 1) for anns in train_coco.anns_by_image.values()
+                 for a in anns if a["bbox"][2] <= 1 or a["bbox"][3] <= 1]:
+    _degen[train_coco.categories[_cid]["name"]] = _degen.get(train_coco.categories[_cid]["name"], 0) + _n
+_sup = C.dataset_stats(train_coco, maps)["per_class"] if _degen else {}
+for _name, _n in sorted(_degen.items(), key=lambda kv: -kv[1]):
+    print(f"  ! degenerate (<=1px) boxes: {_n} of {_name!r}'s {_sup.get(_name, 0)} train "
+          f"annotations{' -- ALL of them, the class is effectively unlabelled' if _n == _sup.get(_name) else ''}")
+
 # %% [markdown]
 # ## 4. Profile the dataset -- this predicts your ceiling
 #
-# Read these four plots as a forecast:
+# Read these four plots as a forecast. The numbers below are the ones this
+# export actually produces (measured, not assumed -- an earlier revision of this
+# cell forecast a small-object problem and was wrong on every count):
 #
-# * **class imbalance > ~10x** -> the rare classes will sit near AP 0 for the
-#   first many epochs. Report per-class AP, never just the mean.
-# * **most boxes in the "small" bucket** -> raw `AP` will look terrible while
-#   `AP50` looks fine. That is a localisation-precision problem, not a
-#   detection failure, and it is the normal shape for scratch/dent data.
-# * **wide aspect-ratio spread** -> scratches are long and thin; a detector with
-#   square-ish priors will struggle. DETR has no anchors, so it is comparatively
-#   good here - that is a real hypothesis to test in notebook 04.
+# * **class imbalance ~503x** (`front-bumper-dent` 4,025 boxes vs
+#   `Major-Rear-Bumper-Dent` 8) -> the tail classes sit near AP 0 for a long
+#   time, and several have single-digit *valid* support so their AP is a coin
+#   flip rather than a measurement. Report per-class AP with its support count,
+#   never just the mean. **This is the bottleneck on this dataset.**
+# * **almost every box is COCO-`large`** -- 97.3% train / 98.6% valid, and the
+#   median box covers **25.6% of the frame**. These are *panel-level* labels
+#   (`front-bumper-dent`, `doorouter-dent`, `bonnet-dent`): the box bounds the
+#   whole panel, not the damage mark. Two consequences: `APs` rests on 1 valid
+#   box and `APm` on 15, so **neither is estimable** and a mean over them is
+#   misleading (`APl` simply *is* the AP); and localisation is geometrically
+#   easy, because a large box is IoU-forgiving. Expect `AP50` high, `AP75`
+#   interpretable and *not* the ceiling, and `loss_bbox` / `loss_giou` to
+#   converge early. The task is closer to "which panel is damaged, and how" than
+#   to fine-grained damage detection.
+# * **aspect ratio is mildly elongated and symmetric** -- median
+#   `log2(w/h) = 0.00`, 22.7% of boxes at >=2:1, 5.7% at >=3:1. Worth an
+#   aspect-ratio stratum *with its support count* (notebook 01b derives the
+#   cuts), but it is not the headline and these are panels, not thin scratches:
+#   the scratch classes hold 51 of 22,006 train annotations, and none at all in
+#   valid. Anchor-free vs
+#   anchor-based priors is still a fair question for notebook 04, just a much
+#   smaller effect than the old framing claimed.
 # * **many boxes per image** -> DETR uses 100 object queries by default; if the
 #   max here is far under that you have plenty of headroom.
 
@@ -141,6 +176,30 @@ plt.show()
 
 print("train size buckets:", stats_train["size_split"])
 print("common image sizes:", stats_train["img_sizes"])
+
+# The forecast above turns on three numbers, so print them rather than trusting
+# the prose. `rel_areas` is box area / image area -- the readable version of
+# "COCO-large" once every image is the same 640x640.
+for nm, st in (("train", stats_train), ("valid", stats_val)):
+    sp = st["size_split"]
+    n = max(len(st["areas"]), 1)
+    ar = np.log2(np.asarray(st["aspects"]))
+    print(f"{nm:>6}: large {sp['large']}/{n} = {sp['large'] / n:.1%}  "
+          f"medium {sp['medium']}  small {sp['small']}  |  "
+          f"median box = {np.median(st['rel_areas']):.1%} of the frame  |  "
+          f"|log2(w/h)|>=1: {(np.abs(ar) >= 1).mean():.1%}  (median {np.median(ar):+.2f})")
+print("-> APs/APm are arithmetic on a handful of boxes, not measurements. Do not headline a mean "
+      "over them; notebook 01b derives percentile strata that do have support.")
+# Reconciliation, because the prose above and this print disagree by design.
+# `dataset_stats` counts EVERY json annotation (train 22,006), including the 14
+# degenerate 1x1 boxes flagged in section 3. All 14 are 1x1, so all 14 land in
+# `small`: this prints train small=26 and large 97.2%, while README/BENCHMARK quote
+# 12 and 97.3% off the 21,992 degenerate-excluded box measurement. Both are right;
+# the denominator is the difference, and `small` is the only bucket it moves.
+_nd = sum(_degen.values())
+print(f"   (train small={stats_train['size_split']['small']} counts the {_nd} degenerate <=1px boxes; "
+      f"excluding them gives {stats_train['size_split']['small'] - _nd} over "
+      f"{stats_train['n_boxes'] - _nd} boxes -- BENCHMARK.md section 0a keeps this bookkeeping)")
 
 # %% [markdown]
 # ### Does the val split look like the train split?
@@ -225,16 +284,25 @@ plt.show()
 # otherwise notebook 04's comparison is measuring resolution.
 
 # %%
-# 480 on Apple silicon, 800 on the 5080. This is a compute decision, and it is
-# the biggest single lever on epoch time: the backbone cost is linear in pixels
-# but encoder self-attention is quadratic in the feature grid, so 640 -> 480
-# (0.56x the pixels) cuts an epoch by roughly 40%.
+# 616 = 11 x 56, and that is not an arbitrary number. Two facts pin it:
 #
-# It costs AP on exactly the objects you care about -- thin scratches lose
-# resolution first. Whatever you pick, every model in the lab uses it, and it is
-# recorded in runs/config.json so notebooks 02-04 cannot silently disagree.
-SHORT_SIDE = 480
-MAX_SIZE = int(SHORT_SIDE * 1.6)   # keeps the same aspect-ratio cap as 640/1024
+#   1. This export is UNIFORMLY 640x640 -- verified above, every image in all
+#      three splits. So 640 is a CEILING: training above it upsamples and only
+#      burns compute, training below it discards real signal.
+#   2. RF-DETR requires its input side to be a multiple of 56 (patch/window
+#      constraint). 616 is the largest legal value at or below 640.
+#
+# Picking 616 means DETR, RF-DETR and YOLO are all fed byte-identical 616x616
+# tensors -- the resolution confound is *controlled*, not merely disclosed. An
+# earlier version of this notebook used 480 to make MPS training tractable, which
+# threw away 22% of the linear resolution (480/616 = 0.779) and 39% of the pixels
+# for no reason once training moved to a CUDA box. (Against the native 640 it is
+# 25% and 44%. The "8%" an earlier revision of this comment quoted matches no pair
+# of these numbers at all -- 616 vs 640 is 3.75%.)
+SHORT_SIDE = 616
+MAX_SIZE = 1024        # never binds on a square export; kept for other datasets
+
+assert SHORT_SIDE % 56 == 0, "RF-DETR needs a multiple of 56; notebook 03 will disagree otherwise"
 
 train_ds = D.CocoDetection(
     splits["train"]["images"], splits["train"]["annotations"], maps,
@@ -245,16 +313,37 @@ V.show_augmentations(train_ds, idx=0, n=8, ncols=4, class_names=maps.names)
 plt.show()
 
 # %% [markdown]
-# Check the augmentation didn't destroy the label distribution - `RandomIoUCrop`
-# can silently drop small objects, which is exactly the class you care about
-# here.
+# Check the augmentation didn't destroy the label distribution. The textbook
+# worry about `RandomIoUCrop` is that it silently drops small objects -- **that
+# is not the risk on this dataset**, where the median box already covers a
+# quarter of the frame. The risk here is the opposite one: a crop can slice a
+# panel-sized box in half and hand back a **truncated box still labelled as the
+# whole panel**, so the model is taught that half a bonnet is a `bonnet-dent`
+# with those coordinates. `SanitizeBoundingBoxes` only removes what left the
+# canvas entirely; a box clipped to 40% of its original extent survives and
+# looks perfectly healthy in the count below. So read the survival rate *and*
+# look at the crops above: total count is not the thing that degrades here.
 
 # %%
 from collections import Counter
 before, after = Counter(), Counter()
+rel_before, rel_after = [], []
+
+
+def _rel_areas(img_t, tgt):
+    """Box area as a fraction of the canvas -- comparable across the resize."""
+    h, w = img_t.shape[-2:]
+    b = tgt["boxes"].as_subclass(torch.Tensor)
+    return ((b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1]) / (h * w)).tolist()
+
+
 for i in range(min(120, len(raw_train))):
-    before.update(raw_train[i][1]["labels"].tolist())
-    after.update(train_ds[i][1]["labels"].tolist())
+    im0, t0 = raw_train[i]
+    im1, t1 = train_ds[i]
+    before.update(t0["labels"].tolist())
+    after.update(t1["labels"].tolist())
+    rel_before += _rel_areas(im0, t0)
+    rel_after += _rel_areas(im1, t1)
 
 fig, ax = plt.subplots(figsize=(8, 3))
 x = np.arange(NUM_CLASSES)
@@ -266,6 +355,14 @@ plt.tight_layout(); plt.show()
 
 survival = sum(after.values()) / max(sum(before.values()), 1)
 print(f"box survival rate: {survival:.1%}  (below ~80% -> soften RandomIoUCrop / RandomZoomOut)")
+
+# The truncation channel, which the count above cannot see. If the median box
+# gets much smaller relative to the canvas, crops are cutting panels in half and
+# the surviving labels are describing partial panels.
+mb, ma = float(np.median(rel_before)), float(np.median(rel_after))
+print(f"median box as a share of the canvas: {mb:.1%} -> {ma:.1%} "
+      f"({ma / max(mb, 1e-9):.2f}x)   [RandomZoomOut shrinks boxes legitimately; "
+      "RandomIoUCrop truncating them does not]")
 
 # %% [markdown]
 # ## 8. DataLoader and the two collate strategies
@@ -356,9 +453,16 @@ print("wrote", cfg_path)
 #
 # | signal | value | consequence |
 # |---|---|---|
-# | class imbalance | `stats_train["imbalance_ratio"]` | rare-class AP lags; read per-class AP |
-# | % small boxes | `size_split["small"] / n_boxes` | `AP` << `AP50`; use AP50 as headline |
-# | train images | `n_images` | under ~2k: freeze the backbone early, expect overfitting by epoch ~30 |
+# | class imbalance | `stats_train["imbalance_ratio"]` (~503x) | **the bottleneck.** Tail-class AP lags for a long time; read per-class AP *with its valid support*, and treat single-digit-support classes as unrankable rather than as a low score |
+# | % COCO-`large` boxes | `size_split["large"] / n_boxes` (~97%) | localisation is the easy half. `AP50` high, `AP75` interpretable and not the ceiling, box losses converge early. `APs`/`APm` rest on 1 and 15 valid boxes -> **not estimable**, so the headline must not be a mean over them; `APl` is just the AP again |
+# | % boxes >=2:1 | 22.7% | an aspect-ratio stratum is worth reporting *with n*, not headlining. Not "thin scratches" -- the scratch classes are 51 of 22,006 train annotations and 0 of 1,112 valid ones |
+# | train images | `n_images` (15,166) | not a small-data regime: the backbone-freezing and epoch-30-overfitting advice written for <2k-image sets does not transfer. The overfitting risk that *is* real is per-class, on the tail |
 #
-# Next: **02_detr_pytorch** - DETR with a hand-written training loop, its own
+# The one thing that would change this forecast: a re-export at a different
+# Roboflow version. Every number here is a property of v1, so re-run this cell
+# rather than trusting the prose if `RF_VERSION` changes.
+#
+# Next: **01b_metric_choice** - which of these metrics you are entitled to
+# report, decided from the label file before any GPU time. Then
+# **02_detr_pytorch** - DETR with a hand-written training loop, its own
 # Hungarian matcher, and the attention maps.

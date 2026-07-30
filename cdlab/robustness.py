@@ -9,27 +9,44 @@ tell you that. This is also the axis most likely to actually separate a
 transformer detector from a conv one, so it is worth measuring rather than
 box-ticking.
 
+WHAT THESE CORRUPTIONS ACTUALLY ATTACK ON THIS DATASET, because it is not what
+the phrase "car damage" suggests. The labels here are PANEL-LEVEL --
+`front-bumper-dent`, `doorouter-dent`, `bonnet-dent` -- so the box bounds the
+whole panel and the median annotation covers ~26% of the frame (97% of boxes are
+COCO-large; 1 valid box is COCO-small). Nothing here is a hairline feature that a
+corruption can erase. The mechanism is the other one: a dent is read off
+SHADING and a scratch off LOCAL CONTRAST, both of which are texture and edge
+structure spread across a large region. JPEG quantisation, blur, low contrast and
+glare all degrade exactly that structure while leaving the panel's silhouette
+intact, so the model keeps a plausible box and loses the evidence that the panel
+is damaged at all -- which shows up as class confusion and lost recall, not as
+sloppy localisation. That is why the rows are photometric and why AP50 (not AP75)
+is the key they are read at.
+
 WHAT IS DELIBERATELY NOT HERE: geometric corruptions -- rotation, perspective,
 shear, off-angle warps, elastic. They move the object in the image, so the
 ground-truth box no longer bounds the object, and re-deriving an axis-aligned box
-from a warped one inflates its area (worst for exactly the thin diagonal
-scratches this dataset is hardest on). You would be measuring "how much does AP
-drop when I also corrupt the labels". Every corruption in this module is strictly
-per-pixel or per-neighbourhood: no corruption translates, warps or resizes the
-image, so the boxes in the COCO json stay attached to the object and `evaluate()`
-is reused verbatim.
+from a warped one inflates its area. With panel-sized boxes that inflation is
+large in absolute pixels precisely because the box is large, and it lands on the
+majority of the GT rather than on a thin tail. You would be measuring "how much
+does AP drop when I also corrupt the labels". Every corruption in this module is
+strictly per-pixel or per-neighbourhood: no corruption translates, warps or
+resizes the image, so the boxes in the COCO json stay attached to the object and
+`evaluate()` is reused verbatim.
 
 THE CAVEAT ON THAT CLAIM, because it is not free: "the box still bounds the
 object" is exact for the per-pixel rows (jpeg, brightness, contrast, noise,
 glare, low_light) and only approximate for the two neighbourhood rows.
 `gaussian_blur` at sigma 4.5 and `motion_blur` at 29 px -- both quoted at a
 640 px short side -- spread an object's visible support by roughly +/-14 px
-beyond its GT box. For a 10 px-tall diagonal scratch that is larger than the box
-itself, so at the top severities the blur rows measure "detect an object whose
-evidence now leaks outside its label" as well as "detect a blurred object". The
-labels are still the right ones; the tightness claim is what degrades. Read the
-blur rows with that in mind, and prefer the retention TREND over the absolute
-number at severity 5.
+beyond its GT box. Measured against this GT that is mild, and the honest version
+of the caveat is quantitative rather than alarming: the median valid box has a
+~264 px short side, so +/-14 px is ~5% of it, and only the smallest few percent
+of boxes (P5 short side ~87 px, i.e. ~16%) get close to a leak that matters. So
+the blur rows are readable at their absolute values here, unlike on a dataset of
+genuinely small objects. What still holds is the direction of the bias -- the
+label stays right, its tightness degrades -- so quote the retention TREND
+alongside severity 5, not instead of it.
 
 WHAT THIS MEASURES, HONESTLY: robustness of each model *as trained by its own
 package, default augmentation included*. `ultralytics` trains with HSV jitter and
@@ -200,8 +217,8 @@ def low_light(img: Image.Image, severity: int, rng: np.random.Generator | None =
     """Darkening plus shot noise, the way a phone sensor actually fails at dusk.
 
     Poisson noise is signal-dependent -- it is loudest in the mid-tones and dies
-    in the blacks -- which is why it degrades a faint scratch differently from
-    the additive `gaussian_noise` row.
+    in the blacks -- which is why it degrades the mid-tone shading gradient that
+    makes a dent readable differently from the additive `gaussian_noise` row.
     """
     g = (0.78, 0.62, 0.46, 0.32, 0.20)[severity - 1]
     photons = (300.0, 160.0, 80.0, 40.0, 18.0)[severity - 1]
@@ -232,7 +249,11 @@ def glare(img: Image.Image, severity: int, rng: np.random.Generator | None = Non
     Clearcoat is a mirror. Photograph a damaged panel outdoors and you get a
     blown-out anisotropic streak where the sky reflects, plus a veiling haze
     around it that lifts the blacks. The haze is the part that matters: it
-    crushes local contrast, and a scratch IS local contrast. Two components:
+    crushes local contrast across a wide region, and local contrast is what
+    carries both cues these labels depend on -- the shading gradient that
+    distinguishes a dented panel from a straight one, and the bright/dark edge
+    pair of a scrape on it. The panel outline survives, so the box stays easy and
+    the *damage evidence* is what the corruption removes. Two components:
 
       hot core   : rotated anisotropic Gaussian, screen-blended toward white,
                    elongated because a highlight stretches along panel curvature
@@ -301,8 +322,8 @@ CORRUPTIONS: dict[str, Corruption] = {
     c.name: c
     for c in [
         Corruption("jpeg_compression", jpeg_compression,
-                   "messaging apps and claim portals re-encode; blocking artefacts sit at exactly "
-                   "the spatial frequency of a hairline scratch",
+                   "messaging apps and claim portals re-encode; 8x8 quantisation flattens the "
+                   "low-amplitude shading and texture across a panel, which is the dent cue",
                    ("q75", "q50", "q30", "q20", "q12")),
         Corruption("gaussian_blur", gaussian_blur,
                    "autofocus missed, or the adjuster was too close to the panel",
@@ -329,7 +350,8 @@ CORRUPTIONS: dict[str, Corruption] = {
                    ("s0.04", "s0.07", "s0.11", "s0.16", "s0.24"), stochastic=True),
         Corruption("glare", glare,
                    "specular reflection on clearcoat -- the failure mode unique to photographing "
-                   "cars, and the one most likely to destroy thin scratches",
+                   "cars; it veils a large region's shading, so the panel is still visible and the "
+                   "evidence that it is damaged is not",
                    ("0.30", "0.45", "0.60", "0.75", "0.88"), stochastic=True),
     ]
 }
@@ -935,9 +957,10 @@ def plot_corruption_grid(
                  fontsize=11)
     fig.text(0.005, -0.01,
              "Caveat on the blur rows: gaussian_blur and motion_blur spread an object's visible "
-             "support beyond its GT box (~+/-14 px at severity 5, quoted at a 640 px short side), "
-             "which for a thin scratch exceeds the box height. The label is still correct; its "
-             "tightness is not.",
+             "support beyond its GT box (~+/-14 px at severity 5, quoted at a 640 px short side). "
+             "On this GT that is ~5% of the median box's ~264 px short side, so the leak is mild "
+             "and only the smallest few percent of boxes approach it. The label stays correct; its "
+             "tightness degrades slightly.",
              fontsize=7, va="top", color="#C44E52")
     fig.tight_layout()
     return fig

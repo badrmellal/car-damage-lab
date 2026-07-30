@@ -119,7 +119,8 @@ print("params:", E.count_params(model))
 #
 # ~60% is the frozen-BN ResNet-50 backbone. This is why the backbone gets a
 # 10x smaller learning rate: it already knows what an edge and a car panel look
-# like, and blowing it up on 1-2k images is the fastest way to overfit.
+# like, and blowing it up on 15,166 images (22,006 boxes, 4,025 of them one
+# class) is the fastest way to overfit.
 
 # %%
 groups = {}
@@ -330,9 +331,12 @@ plt.show()
 #   don't drown the 5 real ones.
 # * `loss_bbox` - L1 on matched pairs, in normalised cxcywh, divided by the
 #   number of ground-truth boxes in the batch.
-# * `loss_giou` - `1 - GIoU`. L1 alone is scale-dependent (the same 10px error
-#   matters far more on a small scratch than a big dent); GIoU is not, and it
-#   still gives gradient when boxes don't overlap at all.
+# * `loss_giou` - `1 - GIoU`. L1 alone is scale-dependent: the same 10px error
+#   costs far more IoU on a small box than on a large one. That is the general
+#   argument, and it is *weaker than usual on this dataset*, where ~97% of boxes
+#   are COCO-large and the scale spread is narrow. What still earns GIoU its
+#   place here is the second property: it keeps giving gradient when the boxes do
+#   not overlap at all, which is exactly the regime of an untrained query.
 
 # %%
 def detr_loss(logits, pred_boxes, targets_norm, indices, num_classes,
@@ -415,7 +419,8 @@ plt.tight_layout(); plt.show()
 # %% [markdown]
 # ## 5. Optimiser, param groups, schedule
 #
-# DETR's recipe, and the parts that matter on a small dataset:
+# DETR's recipe, and the parts that matter at this batch size and dataset size
+# (15,166 train images -- moderate, not small):
 #
 # * backbone at `1e-5`, everything else at `1e-4`. Not optional - a single LR
 #   wrecks the pretrained ResNet.
@@ -441,8 +446,13 @@ LR = REFERENCE_LR * BATCH / REFERENCE_BATCH      # 2.5e-5 at batch 4
 LR_BACKBONE = LR / 10                            # the 10x rule is DETR's, not the scaling rule's
 WD, CLIP = 1e-4, 0.1
 
-# 15k train images at batch 4 is ~3.8k steps/epoch. On MPS at 480px that is
-# ~75 min/epoch, so 8 epochs is ~10h. On the 5080 run the full recipe.
+# 15,166 train images at batch 4 is 3,791 steps/epoch (drop_last=True). The one
+# real measurement: 82 min for that epoch on MPS at 480px (docs/CUDA_5080.md S1) --
+# not the "~75 min" an earlier revision of this comment guessed. 480 is also no
+# longer the protocol; short_side is 616, which is 616^2/480^2 = 1.65x the pixels,
+# so an MPS epoch at the protocol geometry EXTRAPOLATES to ~2.3h and 8 epochs to
+# ~18h. That extrapolation is why MPS rows are non-reportable and the 5080 is the
+# reference device (BENCHMARK.md S1); on the 5080 run the full recipe.
 EPOCHS = 8 if DEVICE.type == "mps" else 50
 
 print(f"batch={BATCH}  lr={LR:.2e}  backbone_lr={LR_BACKBONE:.2e}  epochs={EPOCHS}")
@@ -544,8 +554,23 @@ for epoch in range(EPOCHS):
 
     elapsed = (time.perf_counter() - t_start) / 60
     lr_now = optimizer.param_groups[0]["lr"]
-    print(f"epoch {epoch+1}/{EPOCHS}  val_loss={vl['loss']:.4f}  lr={lr_now:.2e}  "
-          f"elapsed={elapsed:.1f} min  eta={elapsed / (epoch + 1) * (EPOCHS - epoch - 1):.0f} min")
+
+    # Memory, every epoch. An earlier MPS run finished epoch 1 correctly in 82 min
+    # and then spent 11h42m making zero progress: the process had been evicted to
+    # swap (87% of 8 GB used, 103 GB swapped out, 0% CPU). Nothing in the loss
+    # curves showed it -- the curves simply stopped advancing. If this number
+    # climbs epoch over epoch you are leaking and the run will die overnight.
+    if DEVICE.type == "cuda":
+        mem = f"  vram_peak={torch.cuda.max_memory_allocated()/2**30:.2f} GiB"
+        torch.cuda.reset_peak_memory_stats()
+    elif DEVICE.type == "mps":
+        mem = f"  mps_alloc={torch.mps.current_allocated_memory()/2**30:.2f} GiB"
+    else:
+        mem = ""
+
+    live.note(f"epoch {epoch+1}/{EPOCHS}  val_loss={vl['loss']:.4f}  lr={lr_now:.2e}{mem}  "
+              f"elapsed={elapsed:.1f} min  "
+              f"eta={elapsed / (epoch + 1) * (EPOCHS - epoch - 1):.0f} min")
 
     if vl["loss"] < best:
         best = vl["loss"]
@@ -555,10 +580,10 @@ for epoch in range(EPOCHS):
     giou_floor = min(giou_floor, giou_now)
     if giou_now > GIOU_TOLERANCE * giou_floor:
         diverged = True
-        print(f"\n!! DIVERGED: smoothed loss_giou is {giou_now:.3f}, "
-              f"{giou_now / giou_floor:.2f}x its floor of {giou_floor:.3f}.")
-        print(f"   The box head has blown up. Lower LR (currently {LR:.2e}) and restart; "
-              f"best.pt from epoch {epoch} is still on disk.")
+        live.note(f"!! DIVERGED: smoothed loss_giou is {giou_now:.3f}, "
+                  f"{giou_now / giou_floor:.2f}x its floor of {giou_floor:.3f}. "
+                  f"The box head has blown up. Lower LR (currently {LR:.2e}) and restart; "
+                  f"best.pt from epoch {epoch} is still on disk.")
         break
 
 print(f"{'ABORTED' if diverged else 'done'} in {(time.perf_counter()-t_start)/60:.1f} min, "
@@ -762,8 +787,15 @@ plt.show()
 #   resolution, or check your GIoU term.
 # * **bkg** high -> hallucinating. Lower the score threshold you deploy at, or
 #   add hard negatives.
-# * **miss** high -> not detecting at all. Usually the small-object bucket;
-#   check `AP_s` in the table above.
+# * **miss** high -> not detecting at all. The reflex is to blame the
+#   small-object bucket and check `AP_s`; **do not do that here.** This export
+#   has 1 COCO-small and 15 COCO-medium boxes in valid, so `AP_s`/`AP_m` are
+#   arithmetic on a handful of boxes and cannot explain anything. Misses on this
+#   dataset come from the **class tail** -- nine of 22 classes under 250 train
+#   instances, several single-digit in valid -- so read `miss` against the
+#   per-class AP50-vs-support plot below, and read `cls` next to it: a tail class
+#   the model localises but names wrong lands in `cls`, one it never proposes
+#   lands in `miss`, and the fixes differ (rebalance/merge vs. more recall).
 # * **dupe** high -> the same damage detected twice. This is the number that
 #   tests DETR's central claim. DETR has no NMS: duplicate suppression is
 #   supposed to come *for free* from one-to-one Hungarian matching. If `dupe` is
@@ -793,6 +825,42 @@ print(totals)
 n_gt = totals["tp"] + totals["cls"] + totals["loc"] + totals["miss"]
 print(f"duplicate rate: {totals['dupe'] / max(totals['tp'], 1):.1%} of true positives")
 print(f"recall proxy  : {totals['tp'] / max(n_gt, 1):.1%}")
+
+# %% [markdown]
+# ### Is the error budget going where the data says it should?
+#
+# The dataset profile in notebook 01 forecast that **classification of the tail**,
+# not localisation and not object size, is the binding constraint here. This is
+# the cheapest check of that forecast: per-class AP50 against how much training
+# supervision the class got. If the low-support classes are the ones near zero,
+# the forecast held and the next experiment is a rebalancing / taxonomy one --
+# not a resolution one.
+
+# %%
+sup = cfg.get("stats", {}).get("train_per_class", {})
+n_sup = np.array([sup.get(c, 0) for c in CLASS_NAMES], dtype=float)
+ap50_c = np.asarray(detr_res.per_class_ap50, dtype=float)
+
+fig, ax = plt.subplots(figsize=(7.2, 3.6))
+ok = n_sup > 0
+ax.scatter(n_sup[ok], ap50_c[ok], s=26, color=V.class_color(0))
+for i in np.where(ok)[0]:
+    ax.annotate(CLASS_NAMES[i], (n_sup[i], ap50_c[i]), fontsize=6,
+                textcoords="offset points", xytext=(4, 3))
+ax.axvline(250, color="#C44E52", ls="--", lw=1)
+ax.text(250, ax.get_ylim()[1], " 250 train instances", fontsize=7, color="#C44E52", va="top")
+ax.set_xscale("log")
+ax.set_xlabel("train instances for that class (log)")
+ax.set_ylabel("val AP50")
+ax.set_title("per-class AP50 vs train support -- the tail is the axis to work on")
+ax.grid(alpha=0.25)
+plt.tight_layout(); plt.show()
+
+tail = ok & (n_sup < 250)
+if tail.any():
+    print(f"classes under 250 train instances: {int(tail.sum())}/{len(CLASS_NAMES)}, "
+          f"mean AP50 {np.nanmean(ap50_c[tail]):.3f} vs {np.nanmean(ap50_c[ok & ~tail]):.3f} "
+          "for the rest. Macro AP averages both with equal weight (notebook 01b, section 1).")
 
 # %% [markdown]
 # ### The worst images
@@ -844,7 +912,10 @@ print(lat, params)
 #    attention, converges in ~10x fewer epochs. This is the honest answer to
 #    "DETR is slow to train".
 # 4. Freeze the backbone entirely (`p.requires_grad = False`) for the first 5
-#    epochs. On <2k images this usually helps.
+#    epochs. This is standard <2k-image advice and **this split is 15,166
+#    images**, so treat it as a speed knob (the backbone is ~60% of the
+#    parameters) rather than an expected AP win. The per-class overfitting risk
+#    here is on the tail, which freezing does not address.
 # 5. Change `eos_coefficient` 0.1 -> 0.05 and watch precision/recall trade.
 # 6. Replace the HF loss with your `detr_loss` and add a focal term for the
 #    rare classes.

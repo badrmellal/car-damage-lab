@@ -12,8 +12,10 @@
 #    is a class you cannot claim. If a class has 14 val instances, its AP is a
 #    coin flip, and because COCO mAP is an *unweighted mean over classes*, that
 #    coin flip is in your headline number with the same weight as the class with
-#    800 instances. The question "should I merge my rare classes into a parent
-#    class" is answerable from the label file, today.
+#    205 (`front-bumper-dent`, the actual val maximum -- the "800" an earlier
+#    revision used here was that class's *train* count leaking into a sentence
+#    about val instances). The question "should I merge my rare classes into a
+#    parent class" is answerable from the label file, today.
 #
 # 2. **Is COCO mAP the right instrument for these objects?** COCO's size buckets
 #    are absolute pixel areas (32², 96²) and IoU is unforgiving to elongated
@@ -24,11 +26,21 @@
 # implements the metrics; this notebook tells you which of them you are entitled
 # to report and why.
 #
-# > A note on honesty, because it decides how the last cell reads: several of
-# > the arguments against COCO mAP are only true for *some* datasets. If this
-# > export turns out to be uniformly 640×640 (Roboflow often resizes), the
-# > relative-vs-absolute-area argument is void here and this notebook will say
-# > so rather than repeating a complaint that does not apply.
+# > **Measured premise, before any argument.** This export is uniformly
+# > **640×640**: exactly one distinct `(width, height)` in every split —
+# > 15,166 train / 773 valid / 387 test images — because Roboflow's own
+# > `README.roboflow.txt` records `Resize to 640x640 (Stretch)`. Two consequences
+# > run through everything below.
+# >
+# > 1. The generic "COCO's absolute area buckets really measure capture
+# >    resolution" complaint **does not apply here**, and this notebook does not
+# >    make it. Relative area is absolute area / 640², so the two bucketings are
+# >    the same numbers rescaled and COCO's cuts are perfectly well defined.
+# >    §3 measures what is actually wrong with them instead, which is worse.
+# > 2. 640 is a **ceiling**, not a taste: the pixels were already thrown away by
+# >    Roboflow, so training above it upsamples and only spends compute. That
+# >    also makes the input resolution *controllable* across DETR / RF-DETR /
+# >    YOLO rather than a confound — see §3.
 
 # %%
 import sys, json, math
@@ -55,8 +67,8 @@ maps = C.LabelMaps(
     dropped=[],
 )
 
-train_coco = C.load_coco(cfg["splits"]["train"]["annotations"])
-val_coco = C.load_coco(cfg["splits"]["valid"]["annotations"])
+SPLITS = {s: C.load_coco(cfg["splits"][s]["annotations"]) for s in ("train", "valid", "test")}
+train_coco, val_coco, test_coco = SPLITS["train"], SPLITS["valid"], SPLITS["test"]
 stats_train = C.dataset_stats(train_coco, maps)
 stats_val = C.dataset_stats(val_coco, maps)
 
@@ -65,12 +77,32 @@ print(val_coco)
 print(f"\n{len(CLASS_NAMES)} classes: {CLASS_NAMES}")
 print(f"protocol resize: short_side={SHORT_SIDE} max_size={MAX_SIZE}")
 
+# The one load-bearing image-geometry check in this notebook, run on every split
+# rather than asserted in prose: §3, §4 and §5 all assume a single native size,
+# so if a future export stops being uniform this cell fails instead of quietly
+# turning the arguments below into the wrong ones.
+IMG_SIZES = {s: Counter((im["width"], im["height"]) for im in c.images.values())
+             for s, c in SPLITS.items()}
+print()
+for s, sz in IMG_SIZES.items():
+    print(f"{s:>6}: {sum(sz.values()):>6} images | distinct (width,height): {len(sz)} | "
+          + ", ".join(f"{w}x{h} ({n})" for (w, h), n in sz.most_common(3)))
+NATIVE = {wh for sz in IMG_SIZES.values() for wh in sz}
+assert len(NATIVE) == 1, f"this notebook assumes one native image size, measured {NATIVE}"
+(NATIVE_W, NATIVE_H), = NATIVE
+NATIVE_SIDE = min(NATIVE_W, NATIVE_H)
+print(f"native export size: {NATIVE_W}x{NATIVE_H} everywhere (Roboflow: 'Resize to 640x640 (Stretch)')")
+
 # %% [markdown]
-# `dataset_stats` returns the box geometry as flat lists, which loses the
-# pairing between a box and the image it came from. Everything in sections 3
-# and 4 needs that pairing (a 30px box in a 4000px photo and a 30px box in a
-# 640px photo are not the same object), so build one array-of-boxes frame here
-# and reuse it. One pass, no surprises later.
+# `dataset_stats` returns the box geometry as flat lists. Build one
+# array-of-boxes frame instead, so §3 and §4 read the boxes the evaluator reads
+# and nothing is recomputed from a second definition later.
+#
+# `iw`/`ih` ride along per box purely for **portability** to a second export (the
+# `dataset_key` in §5), not because they distinguish anything here: they are
+# constant columns at 640, so every "relative to the image" column derived from
+# them would be an absolute column divided by 640 — the same numbers under a
+# less readable unit. None are kept.
 
 # %%
 def box_frame(coco: C.CocoData, maps: C.LabelMaps) -> dict[str, np.ndarray]:
@@ -92,19 +124,13 @@ def box_frame(coco: C.CocoData, maps: C.LabelMaps) -> dict[str, np.ndarray]:
     f["area"] = f["w"] * f["h"]
     f["min_side"] = np.minimum(f["w"], f["h"])
     f["max_side"] = np.maximum(f["w"], f["h"])
-    f["img_diag"] = np.sqrt(f["iw"] * f["ih"])          # scale-free reference
-    f["rel_area"] = f["area"] / (f["iw"] * f["ih"])
-    f["rel_min_side"] = f["min_side"] / f["img_diag"]   # the surrogate in the spec
     f["log_ar"] = np.log2(f["w"] / f["h"])
     return f
 
 
 BOX = box_frame(val_coco, maps)
 BOX_TRAIN = box_frame(train_coco, maps)
-IMG_SIZES = Counter((int(w), int(h)) for w, h in zip(BOX["iw"], BOX["ih"]))
 print(f"val boxes: {len(BOX['w'])}   train boxes: {len(BOX_TRAIN['w'])}")
-print(f"distinct val image sizes: {len(IMG_SIZES)} ->",
-      ", ".join(f"{w}x{h} ({n} boxes)" for (w, h), n in IMG_SIZES.most_common(5)))
 
 # %% [markdown]
 # ## 1. Statistical power per class: how wide is the interval you are about to
@@ -494,149 +520,149 @@ plt.show()
 # stop.
 
 # %% [markdown]
-# ## 3. Relative vs absolute area: are COCO's size buckets even measuring size?
+# ## 3. COCO's size buckets: which of `APs` / `APm` / `APl` is even estimable?
 #
-# COCO calls a box `small` under 32² px, `medium` under 96², `large` above.
-# Those are **absolute pixel counts**, which only measure object size if every
-# image has the same resolution and framing. On variable-resolution web-scraped
-# photos they partly measure how far away the photographer stood and what the
-# CDN resized to.
+# COCO calls a box `small` under 32² px, `medium` under 96², `large` above. At one
+# native image size those cuts are perfectly well defined — absolute area is
+# relative area times 640², so nothing about them "secretly measures resolution"
+# and the usual complaint is not available. The real defect is measurable and
+# much larger: **those two boundaries were calibrated on COCO's object-size
+# distribution, and this dataset's boxes are nowhere near it.** Damage fills the
+# frame in these photos; COCO's `small` was designed for a traffic light 40m away.
 #
-# But that critique is only *true* if this export actually has variable
-# resolution — Roboflow frequently resizes everything to a fixed square. Check
-# before complaining.
+# So the question is not whether the buckets are the right *coordinate frame*. It
+# is whether they contain enough boxes to estimate an AP at all. Count them.
 
 # %%
-uniform = len(IMG_SIZES) == 1
-print(f"distinct image sizes in val: {len(IMG_SIZES)}")
-for (w, h), n in IMG_SIZES.most_common(6):
-    print(f"  {w}x{h}: {n} boxes")
-
 sq = np.sqrt(BOX["area"])
 coco_bucket = np.where(BOX["area"] < 32**2, 0, np.where(BOX["area"] < 96**2, 1, 2))
-print("\nCOCO buckets on the original coordinates:",
-      dict(zip(["small", "medium", "large"], np.bincount(coco_bucket, minlength=3).tolist())))
+pops = np.bincount(coco_bucket, minlength=3)
+n_box = len(sq)
+print(f"{n_box} val boxes, all on {NATIVE_W}x{NATIVE_H} images")
+for b, (nm, rng, apn) in enumerate([("small", "area < 32^2", "APs"),
+                                    ("medium", "32^2 <= area < 96^2", "APm"),
+                                    ("large", "area >= 96^2", "APl")]):
+    n = int(pops[b])
+    print(f"  COCO {nm:<7}({rng:<19}): {n:>5} boxes ({n / n_box:6.1%})  -> {apn} "
+          + ("NOT ESTIMABLE" if n < 25 else "estimable"))
+print(f"\nmin(w,h): median {np.median(BOX['min_side']):.1f}px on a {NATIVE_SIDE}px image "
+      f"(= {np.median(BOX['min_side']) / NATIVE_SIDE:.0%} of the side), P1 "
+      f"{np.percentile(BOX['min_side'], 1):.1f}px; only "
+      f"{int((BOX['min_side'] < 32).sum())}/{n_box} boxes have a short side under 32px.")
+print(f"So APs is computed from {pops[0]} box and APm from {pops[1]}. Neither is a measurement -- they are "
+      "not noisy estimates of a size effect, they are arithmetic on a handful of boxes -- and with "
+      f"{pops[2] / n_box:.1%} of the GT in one bucket, APl IS the AP. Quoting the APs/APm/APl triple on "
+      "this dataset reports one number three times plus two coin flips.")
 
-# The same boxes as the model actually sees them: eval_transforms resizes the
-# short side to SHORT_SIDE unless that pushes the long side past MAX_SIZE.
-scale = np.minimum(SHORT_SIDE / np.minimum(BOX["iw"], BOX["ih"]),
-                   MAX_SIZE / np.maximum(BOX["iw"], BOX["ih"]))
-area_net = BOX["area"] * scale**2
-net_bucket = np.where(area_net < 32**2, 0, np.where(area_net < 96**2, 1, 2))
+# %%
+# The protocol resize, since a size-bucket claim is a claim about a coordinate
+# frame. At one native size it is a single global factor for every image, so it
+# cannot move any box between buckets: there is no "AP is computed in original
+# coordinates but the model saw resized pixels" discrepancy here to correct for.
+SCALE = min(SHORT_SIDE / NATIVE_SIDE, MAX_SIZE / max(NATIVE_W, NATIVE_H))
+print(f"protocol resize: {NATIVE_W}x{NATIVE_H} -> {round(NATIVE_W * SCALE)}x{round(NATIVE_H * SCALE)}, "
+      f"one factor {SCALE:.4f} for every image -> bucket membership is invariant by construction.")
+print(f"short_side={SHORT_SIDE} = {SHORT_SIDE // 56}x56 satisfies RF-DETR's multiple-of-56 constraint at or "
+      f"below the native {NATIVE_SIDE}, and the inputs are already square, so DETR (aspect-preserving), "
+      "RF-DETR (square) and YOLO (letterbox, zero padding on a square) can be shown the SAME pixel count. "
+      "Input resolution is a CONTROLLED variable in this benchmark, not an irreducible confound.")
+print(f"{NATIVE_SIDE} is also a ceiling rather than a preference: Roboflow already downsampled to it, so "
+      "training above it upsamples an interpolation and training below it discards real signal.")
 
-mig = np.zeros((3, 3), int)
-for a, b in zip(coco_bucket, net_bucket):
-    mig[a, b] += 1
-moved = int(mig.sum() - np.trace(mig))
-print(f"\nsame boxes after the protocol resize (scale range "
-      f"{scale.min():.2f}-{scale.max():.2f}):")
-print("            ->small ->medium ->large")
-for i, nm in enumerate(["small ", "medium", "large "]):
-    print(f"  {nm}  " + "".join(f"{mig[i, j]:>9}" for j in range(3)))
-print(f"{moved}/{len(coco_bucket)} boxes ({moved / max(len(coco_bucket), 1):.1%}) "
-      f"change COCO bucket between the coordinates AP is computed in and the "
-      f"pixels the model is shown.")
-
-# Percentile cuts on the resolution-free surrogate. Derived through
-# `smallclass.surrogate_values` rather than from the local BOX frame, so the cuts
-# frozen below are byte-identical to the ones the evaluator will stratify on --
-# two implementations of "the same" surrogate is exactly how strata silently
-# drift apart between a notebook figure and a metrics table.
+# %%
+# Percentile cuts, derived through `smallclass.surrogate_values` rather than from
+# the local BOX frame, so the cuts frozen in §5 are byte-identical to the ones the
+# evaluator will stratify on -- two implementations of "the same" surrogate is
+# exactly how strata silently drift apart between a notebook figure and a metrics
+# table. The axis is min(w,h) in export px: see §4 for why not area.
 CUT_PCTS = (25, 50, 75)
-sv_rel = S.surrogate_values(val_coco, "min_side_rel")
-if len(sv_rel) == len(BOX["rel_min_side"]):
-    assert np.allclose(np.sort(sv_rel), np.sort(BOX["rel_min_side"]), atol=1e-9)
+sv = S.surrogate_values(val_coco, "min_side")
+if len(sv) == len(BOX["min_side"]):
+    assert np.allclose(np.sort(sv), np.sort(BOX["min_side"]), atol=1e-9)
 else:
-    print(f"note: smallclass sees {len(sv_rel)} boxes, this notebook {len(BOX['rel_min_side'])} "
+    print(f"note: smallclass sees {len(sv)} boxes, this notebook {len(BOX['min_side'])} "
           "-- the difference is annotations in categories build_label_maps dropped.")
-cuts_rel, _ = S.derive_cuts(sv_rel, CUT_PCTS)
+cuts_px, _ = S.derive_cuts(sv, CUT_PCTS)
 cuts_ar, _ = S.derive_cuts(S.surrogate_values(val_coco, "log_aspect"), CUT_PCTS)
-cuts_px_at_median = np.array(cuts_rel) * np.median(BOX["img_diag"])
-print(f"\npercentile cuts on min_side_rel = min(w,h)/sqrt(W*H):")
-for p, cr, cp in zip(CUT_PCTS, cuts_rel, cuts_px_at_median):
-    print(f"  P{p}: {cr:.4f}  (= {cp:.1f}px min side at the median image)")
+print(f"\npercentile cuts on min_side = min(w,h), in export px:")
+for p, c in zip(CUT_PCTS, cuts_px):
+    print(f"  P{p}: {c:.1f}px  (= {c / NATIVE_SIDE:.0%} of the {NATIVE_SIDE}px image side)")
 print("percentile cuts on log_aspect = |log2(w/h)|:")
 for p, ca in zip(CUT_PCTS, cuts_ar):
     print(f"  P{p}: {ca:.3f}  (= a {2**ca:.1f}:1 box)")
+strata_n = np.bincount(np.searchsorted(cuts_px, sv, side="right"), minlength=4)
+print(f"min_side quartile strata hold {strata_n.tolist()} boxes -- four strata that exist, against COCO's "
+      f"{pops.tolist()}.")
 
 # %%
 fig, axes = plt.subplots(1, 2, figsize=(13, 4.4))
 
 ax = axes[0]
-ax.hist(sq, bins=60, color=V.class_color(0), alpha=0.85, label="original coordinates")
-ax.hist(np.sqrt(area_net), bins=60, color=V.class_color(3), alpha=0.55,
-        label=f"after resize to short_side={SHORT_SIDE}")
+ax.hist(sq, bins=60, color=V.class_color(0), alpha=0.85)
 for thr, lab, frac in [(32, "small|medium", 0.95), (96, "medium|large", 0.78)]:
     ax.axvline(thr, color="#C44E52", ls="--", lw=1)
     ax.text(thr, ax.get_ylim()[1] * frac, f" {lab}", fontsize=7, color="#C44E52")
 ax.set_xlim(0, float(np.percentile(sq, 99)))
-ax.set_xlabel("sqrt(box area) px")
-ax.set_title("COCO's absolute cuts, in two coordinate frames")
-ax.legend(fontsize=7)
+ax.set_xlabel(f"sqrt(box area) px, export coordinates ({NATIVE_W}x{NATIVE_H})")
+ax.set_title(f"COCO's cuts sit in the left tail: {pops[2] / n_box:.0%} of boxes are 'large'")
 
 ax = axes[1]
 for b, nm in enumerate(["small", "medium", "large"]):
     m = coco_bucket == b
     if m.sum():
-        ax.scatter(sq[m], BOX["rel_min_side"][m], s=9, alpha=0.55,
+        ax.scatter(sq[m], BOX["min_side"][m], s=9, alpha=0.55,
                    color=V.class_color(b), label=f"COCO {nm} (n={int(m.sum())})")
-for cr, p in zip(cuts_rel, CUT_PCTS):
-    ax.axhline(cr, color="#8C8C8C", lw=1, ls=":")
-    ax.text(ax.get_xlim()[1], cr, f" P{p}", fontsize=7, color="#8C8C8C", ha="right", va="bottom")
+for c, p in zip(cuts_px, CUT_PCTS):
+    ax.axhline(c, color="#8C8C8C", lw=1, ls=":")
+    ax.text(ax.get_xlim()[1], c, f" P{p}", fontsize=7, color="#8C8C8C", ha="right", va="bottom")
 ax.set_xscale("log")
 ax.set_yscale("log")
-ax.set_xlabel("sqrt(box area) px  -- what COCO buckets on")
-ax.set_ylabel("min(w,h) / sqrt(W*H)  -- resolution-free")
-ax.set_title("vertical spread inside one COCO bucket = the information it loses")
+ax.set_xlabel("sqrt(box area) px  -- the scalar COCO buckets on")
+ax.set_ylabel("min(w,h) px  -- the scalar detectability follows")
+ax.set_title("at equal area, aspect ratio alone moves a box vertically (see §4)")
 ax.legend(fontsize=7)
 ax.grid(alpha=0.2)
-fig.suptitle("Problem (B1): absolute vs relative size", fontsize=11)
+fig.suptitle("Problem (B1): COCO's absolute cuts are degenerate on these box sizes", fontsize=11)
 fig.tight_layout()
 plt.show()
 
-spread = {}
-for b, nm in enumerate(["small", "medium", "large"]):
-    m = coco_bucket == b
-    if m.sum() > 4:
-        lo, hi = np.percentile(BOX["rel_min_side"][m], [10, 90])
-        spread[nm] = (lo, hi, hi / max(lo, 1e-9))
-        print(f"COCO '{nm}': relative min-side P10-P90 = {lo:.4f}-{hi:.4f} ({hi / max(lo, 1e-9):.1f}x range)")
-
-if uniform:
-    print("\nVERDICT: every image in this export is the same size, so the "
-          "absolute-vs-relative critique DOES NOT apply to this dataset. Say so "
-          "and drop it -- repeating a generic complaint that your own data "
-          "refutes is the fastest way to lose a reviewer.")
-else:
-    print("\nVERDICT: image sizes vary, so COCO's absolute buckets partly encode "
-          "capture resolution. Percentile cuts on rel_min_side are the fix, and "
-          "they are derived from the GT above, not chosen.")
+# %% [markdown]
+# **How to read this.** The left panel is the finding: COCO's two boundaries fall
+# in the extreme left tail of this dataset's box-size distribution, so the
+# `small`/`medium` buckets are populated by single-digit and low-double-digit box
+# counts while everything else piles into `large`. `APs` and `APm` are therefore
+# not "noisy" — they are unquotable, and any table that prints them invites a
+# reader to interpret movement in a 1-box statistic. `APl` is the AP under a
+# different name. That is the argument for percentile strata, and note that it
+# never mentions resolution: the cuts are wrong because they were inherited from
+# another domain's object distribution, not because pixels are ambiguous.
+#
+# The right panel is the second, independent reason the strata cut on
+# **min(w, h)** rather than area. Both axes are px in the export frame, and at
+# fixed area the only thing that can move a point vertically is aspect ratio — so
+# the vertical spread is precisely what §4 is about. A 600×105 crease and a
+# 251×251 dent have the same 63,000 px² of area and very different tolerance to
+# displacement (35px vs 84px at IoU 0.5). Area cannot see that; the short side is
+# what decides whether a box survives being localised.
 
 # %% [markdown]
-# **How to read this.** The right panel is the whole argument in one picture:
-# every point in a single colour is filed by COCO into the *same* size bucket,
-# and the vertical spread inside that colour is object size information the
-# bucket threw away. If the spread inside `medium` is a factor of several, then
-# `APm` is averaging genuinely different regimes and its movement between models
-# is not interpretable as "got better at medium objects".
+# ## 4. Aspect ratio, the IoU penalty it triggers, and how much slack these boxes
+# actually have
 #
-# The migration matrix is the separate, sharper point, and it holds even at
-# uniform resolution: **AP is computed in original coordinates, but the model
-# saw resized pixels.** A box that COCO calls `medium` may be presented to the
-# backbone at a scale where it lands under a stride-32 feature cell. Any
-# size-bucket claim that ignores the resize is a claim about a coordinate frame
-# nobody trained in.
-#
-# Note which axis the surrogate uses: **min(w, h)**, not area. Area is the wrong
-# scalar for this dataset — a 400×8 scratch has the area of a 57×57 dent and
-# none of its detectability. Min-side is what decides whether an object survives
-# downsampling.
-
-# %% [markdown]
-# ## 4. Thinness, and the IoU penalty it triggers
-#
-# This is the strongest "COCO is the wrong instrument here" argument available,
-# and it needs no model at all — just the closed form of IoU under translation.
+# **Read this section as a general property of IoU, then as a measurement of how
+# much of it applies here — the two answers are different.** The geometry below is
+# exact and dataset-independent: it survives a uniform-640 export untouched
+# because no image size appears in it, just the closed form of IoU under
+# translation. Its *practical weight on this dataset* is limited, and the cells
+# below measure that rather than assuming it: only **22.8%** of val boxes reach 2:1
+# (the cell below prints it; 22.7% is the train figure, and this section is val),
+# the median box short side is ~264 px on a 640 px image, and the classes whose
+# names would justify the word "thin" (`front-bumper-scratch` 22 train boxes,
+# `rear-bumper-scratch` 20, `doorouter-scratch` 9) are 51 annotations of 22,006, and
+# zero of the 1,112 val boxes AP is actually computed on. These
+# are panel-level labels — the box bounds the panel, not the damage mark — so what
+# follows is the correct way to *bound* the label-noise question, not a
+# description of the dataset's central difficulty. That is the class tail (§1).
 #
 # For two identical `w × h` boxes offset by `δ` along the **short** axis:
 #
@@ -646,14 +672,27 @@ else:
 # IoU          = (h − δ) / (h + δ)          <- w cancels completely
 # ```
 #
-# The width does not appear. A scratch's tolerance to displacement is set
-# entirely by its *short* side, so a 400×8 scratch and an 8×8 speck are equally
-# fragile, while the 57×57 dent of identical area is seven times more forgiving.
-# Inverting it gives the number worth quoting:
+# The width does not appear. Tolerance to displacement is set *entirely* by the
+# short side, so a 600×105 crease and a 105×105 patch are equally fragile, while
+# the 251×251 box of the crease's area is 2.4× more forgiving. Inverting it gives
+# the number worth quoting:
 #
 # ```
 # δ(τ) = h · (1 − τ) / (1 + τ)      δ(0.50) = h/3      δ(0.75) = h/7
 # ```
+#
+# Two things to be honest about before reading the numbers, both of which cut
+# against the usual telling of this argument:
+#
+# * `log2(w/h)` is aspect **in the export frame**, and Roboflow stretched every
+#   image to a square independently, so it is not physical object aspect. That is
+#   fine — the export frame is the frame AP is computed in, and it is the frame
+#   the network is shown — but the prose below is about boxes, not about scratches.
+# * The train split carries a 3× 90°-rotation augmentation (`none / cw / ccw`,
+#   per Roboflow's README), which makes its *signed* `log2(w/h)` symmetric by
+#   construction. Val does not. The strata use `|log2(w/h)|`, which is
+#   sign-invariant and therefore unaffected, but a train aspect histogram is not
+#   evidence about the domain and is not presented as such.
 
 # %%
 log_ar = BOX["log_ar"]
@@ -661,6 +700,10 @@ thin_frac = float((np.abs(log_ar) >= 1).mean())
 print(f"|log2(w/h)| >= 1 (a 2:1 box or thinner): {thin_frac:.1%} of val boxes")
 print(f"|log2(w/h)| >= 2 (4:1 or thinner):       {float((np.abs(log_ar) >= 2).mean()):.1%}")
 print(f"median aspect ratio (long/short): {np.median(BOX['max_side'] / BOX['min_side']):.2f}")
+print(f"signed log2(w/h): val mean {log_ar.mean():+.4f} ({float((log_ar > 0).mean()):.1%} wider than tall) "
+      f"vs train mean {BOX_TRAIN['log_ar'].mean():+.4f} "
+      f"({float((BOX_TRAIN['log_ar'] > 0).mean()):.1%}) -- train's symmetry is the rotation "
+      "augmentation, not the domain. |log2| strata are unaffected.")
 
 A_MED = float(np.median(BOX["area"]))
 print(f"\nmedian box area: {A_MED:.0f} px^2  (a square of that area is "
@@ -702,31 +745,43 @@ for tau, c, ls in [(0.5, V.class_color(0), "-"), (0.75, V.class_color(3), "-")]:
     xs = np.sort(tol)
     ax.plot(xs, np.arange(1, len(xs) + 1) / len(xs), lw=1.8, color=c, ls=ls,
             label=f"IoU {tau}: median tolerance {np.median(tol):.1f}px")
-ax.axvspan(1.0, 4.0, color="#8C8C8C", alpha=0.25)
-ax.text(4.4, 0.97, "assumed annotator jitter 1-4px\nMEASURE IT -- BENCHMARK 3.10",
-        fontsize=6.5, color="#4a4a4a", va="top")
 ax.set_xlim(0, float(np.percentile(BOX["min_side"] / 3, 95)))
 ax.set_xlabel("displacement each real GT box tolerates (px)")
 ax.set_ylabel("fraction of val boxes at or below")
 ax.set_title("how much slack this dataset's boxes actually have")
 ax.legend(fontsize=7)
 ax.grid(alpha=0.25)
-fig.suptitle("Problem (B2): IoU is a short-side test, and this dataset is thin", fontsize=11)
+fig.suptitle("Problem (B2): IoU is a short-side test -- measure whether it binds", fontsize=11)
 fig.tight_layout()
 plt.show()
 
+# The number the jitter argument turns on. It is not asserted against an assumed
+# 1-4px annotator band drawn as a sliver on a 166px axis -- that reads as
+# fragility while showing slack. It is quantified against it.
+TOL = {}
 for tau in (0.5, 0.75):
-    tol = BOX["min_side"] * (1 - tau) / (1 + tau)
-    print(f"IoU {tau}: median box tolerates {np.median(tol):.2f}px of displacement; "
-          f"{float((tol < 2).mean()):.1%} of boxes tolerate under 2px, "
-          f"{float((tol < 4).mean()):.1%} under 4px")
+    tol = TOL[tau] = BOX["min_side"] * (1 - tau) / (1 + tau)
+    print(f"IoU {tau}: median box tolerates {np.median(tol):.1f}px of displacement, P5 box "
+          f"{np.percentile(tol, 5):.1f}px; {float((tol < 4).mean()):.2%} of boxes tolerate under 4px, "
+          f"{float((tol < 2).mean()):.2%} under 2px")
+jitter_binds = float((TOL[0.75] < 4).mean())
+print(f"\nVERDICT: at these box sizes IoU 0.75 still buys {np.median(TOL[0.75]):.0f}px of per-edge slack on "
+      f"the median box and {np.percentile(TOL[0.75], 5):.0f}px on the 5th-percentile box, against a plausible "
+      f"1-4px annotator jitter -- two orders of magnitude of headroom. Only {jitter_binds:.2%} of val boxes "
+      "sit inside the band where label noise, not the model, sets the ceiling.\n"
+      "So: AP75 IS interpretable on this dataset, and 'IoU is unforgiving to thin boxes' is a true statement "
+      "about geometry that does NOT bind here. What survives is the RELATIVE claim -- tolerance scales with "
+      f"the short side, and it varies {np.percentile(TOL[0.5], 95) / np.percentile(TOL[0.5], 5):.0f}x across "
+      "this val set (P5 to P95) at one IoU threshold -- which is exactly why the strata cut on min(w,h) and "
+      "why the sweep carries a px axis instead of arguing 0.5 vs 0.75 in the abstract.")
 
 # %% [markdown]
 # The mirror-image reading, which is why the answer is *not* simply "lower the
 # threshold to 0.25". Scale a box concentrically by `k` on its thin axis and the
 # intersection is the original box while the union is the scaled one, so
-# `IoU = 1/k`. At IoU 0.25 a box **four times too tall** still matches. On an
-# 8px scratch that is a 32px box that has stopped localising anything.
+# `IoU = 1/k`. At IoU 0.25 a box **four times too tall** still matches. On this
+# val set's 5th-percentile box (87px short side) that is a 350px box — wider than
+# half the image — counted as a hit.
 #
 # So the low-IoU columns are *recall-oriented and box-quality-blind*, and they
 # belong inside a sweep with that label on them — never as the headline. This
@@ -774,24 +829,22 @@ else:
 decisions.append(
     f"class-agnostic AP50 interval is +/-{pooled_h:.3f} against +/-{fine_s['median_h']:.3f} "
     "for the median class -> it is the number with the best variance properties in the repo.")
-moved_frac = moved / max(len(coco_bucket), 1)
-if uniform:
-    d = ("image sizes are uniform -> DO NOT claim absolute-area buckets encode capture "
-         "resolution on this dataset. Keep percentile strata anyway (they are derived "
-         "from this GT rather than inherited from COCO's object distribution)")
-    d += (f", and keep the resize-migration point ({moved_frac:.0%} of boxes change bucket "
-          "between AP coordinates and network input)." if moved
-          else ". The protocol resize is a no-op here, so drop the migration argument too.")
-    decisions.append(d)
-else:
-    decisions.append(
-        f"image sizes vary ({len(IMG_SIZES)} distinct) and {moved_frac:.0%} of boxes "
-        "change COCO bucket under the protocol resize -> report percentile strata on "
-        "rel_min_side, not APs/APm/APl.")
 decisions.append(
-    f"{thin_frac:.0%} of val boxes are 2:1 or thinner and the median box tolerates "
-    f"{np.median(BOX['min_side'] / 3):.1f}px at IoU 0.5 -> thinness strata and the pixel-tolerance "
-    "axis are justified; a bare AP75 is not interpretable on this data.")
+    f"COCO's absolute buckets hold {pops.tolist()} of {n_box} val boxes -> APs rests on {pops[0]} box "
+    f"and APm on {pops[1]}: DO NOT report the APs/APm/APl triple, and do not claim the reason is "
+    "resolution (this export is one size). Report percentile strata on min_side in px "
+    f"({', '.join(f'{c:.0f}' for c in cuts_px)}), which hold {strata_n.tolist()}.")
+decisions.append(
+    f"the protocol resize is a single {SCALE:.4f} factor on every image, so no box changes size bucket "
+    f"between AP coordinates and network input, and short_side={SHORT_SIDE}={SHORT_SIDE // 56}x56 lets "
+    "DETR/RF-DETR/YOLO see identical pixel counts -> input resolution is a controlled variable in the "
+    "benchmark, not a confound to apologise for.")
+decisions.append(
+    f"{thin_frac:.0%} of val boxes are 2:1 or thinner (P75 aspect {2**cuts_ar[-1]:.1f}:1) -> log_aspect "
+    f"strata and the px-tolerance axis are justified BY THE SPREAD ({np.percentile(TOL[0.5], 5):.0f}-"
+    f"{np.percentile(TOL[0.5], 95):.0f}px of slack at IoU 0.5), not by fragility: the median box tolerates "
+    f"{np.median(TOL[0.75]):.0f}px at IoU 0.75 and only {jitter_binds:.2%} of boxes fall inside a 4px "
+    "jitter band, so AP75 IS interpretable here and label noise is not the binding ceiling.")
 
 print("DECISIONS FROM THIS DATASET\n" + "=" * 70)
 for i, d in enumerate(decisions, 1):
@@ -815,10 +868,17 @@ print("None of them run here: they all take a predictions.json, which does not e
 cfg["metric_choice"] = {
     "power_gate_halfwidth": GATE_H,
     "cut_percentiles": list(CUT_PCTS),
-    "cuts": {"min_side_rel": [float(c) for c in cuts_rel],
+    # min_side in EXPORT px, not the min_side_rel of earlier revisions: at one native
+    # image size the relative axis is this one divided by 640, so it partitions the GT
+    # identically and only makes the frozen numbers unreadable. `bucket_migration_under
+    # _resize` is gone with it -- a global resize factor cannot move a box between
+    # buckets, so the only value it could hold is 0.
+    "cuts": {"min_side": [float(c) for c in cuts_px],
              "log_aspect": [float(c) for c in cuts_ar]},
-    "uniform_image_size": bool(uniform),
-    "bucket_migration_under_resize": moved_frac,
+    "native_image_size": [int(NATIVE_W), int(NATIVE_H)],
+    "uniform_image_size": True,          # asserted in the loading cell, on all three splits
+    "protocol_resize_factor": float(SCALE),
+    "coco_bucket_counts": {"small": int(pops[0]), "medium": int(pops[1]), "large": int(pops[2])},
     "thin_fraction": thin_frac,
     "semantic_parents": {p: [CLASS_NAMES[i] for i in idxs] for p, idxs in sem.items()},
     "unrankable_classes": [CLASS_NAMES[i] for i in range(len(CLASS_NAMES))
@@ -846,17 +906,20 @@ print(f"froze cuts into {ROOT / 'runs' / 'config.json'} -> config['metric_choice
 # | **`headline_variants(...)["class_agnostic"]`** — first | one class, every val box, the narrowest interval in the repo, and it answers the business question ("did you find the damage") with zero exposure to rare-class coin flips |
 # | **`headline_variants(...)["pooled"]`** — second | class-correct matching, pooled ranking. The only number here that measures **cross-class score calibration**, which decides whether the single deployment threshold in §3.6 is even coherent |
 # | **`headline_variants(...)["macro"]`** — third, with the support strip | this is COCO mAP. Printed for comparability, demoted because section 1 showed which classes make its whisker wide |
-# | **`stratified_ap(axis="min_side_rel")` and `axis="log_aspect"`** | replaces `APs/APm/APl`. Cuts are the percentiles frozen into `config.json` above, printed as `value (Pxx)` so a reader sees they were derived. Class-agnostic by default — 8 classes × 4 strata is ~14 boxes a cell, which is not a measurement |
-# | **`iou_sweep(axis="log_aspect")` + `edge_tolerance_px(...)`** | replaces arguing about 0.5 vs 0.75. The pixel axis and the annotator-jitter band are what turn a generic monotone curve into a result |
+# | **`stratified_ap(axis="min_side")` and `axis="log_aspect"`** | replaces `APs/APm/APl`, which on this GT are 1 / 15 / 1096 boxes. Cuts are the px percentiles frozen into `config.json` above, printed as `value (Pxx)` so a reader sees they were derived. Class-agnostic by default — 22 classes × 4 strata over 1112 val boxes is ~13 boxes a cell, which is not a measurement. (`axis="min_side_rel"` exists and is correct in general, but at one native image size it is this axis over 640 and `smallclass` warns as much) |
+# | **`iou_sweep(axis="log_aspect")` + `edge_tolerance_px(...)`** | replaces arguing about 0.5 vs 0.75. The px axis is what turns a generic monotone curve into a result — and here it says the thresholds are *not* binding (median slack 88px at IoU 0.5, 38px at 0.75), so the sweep is read for the spread across strata, not for a label-noise ceiling |
 # | **per-class AP with support**, parents in the table, fine classes in an appendix | `report.py` already gates below 25 and prints bootstrap CIs. Do not duplicate it; feed it the parent taxonomy |
 #
 # And the limits, which go in the caption and not in a footnote:
 #
 # * **Stratum APs compare between models within a stratum, never between
-#   strata.** A thin-stratum AP of 0.2 and a thick-stratum AP of 0.5 do not mean
-#   thin objects are harder by 0.3 — the strata have different prior
-#   detectability. (This is what Hoiem's normalized AP fixes; the fix carries a
-#   large explanation burden, so state the limit instead of implementing it.)
+#   strata.** To illustrate with two invented numbers — nothing here is measured,
+#   no predictions exist yet at this point in the pipeline — an elongated-stratum
+#   AP of 0.2 beside a square-stratum AP of 0.5 would *not* mean elongated boxes
+#   are harder by 0.3. The strata have different prior detectability, different
+#   GT counts and different class mixes, so the difference is not attributable.
+#   (This is what Hoiem's normalized AP fixes; the fix carries a large
+#   explanation burden, so state the limit instead of implementing it.)
 # * **Whether a thin-stratum collapse is the model or the matcher is left
 #   open.** The NWD-matched rescoring that would separate them was cut from
 #   `cdlab.smallclass`: `C` is a free constant, so `AP_NWD − AP_IoU` is positive
@@ -921,10 +984,12 @@ print(f"froze cuts into {ROOT / 'runs' / 'config.json'} -> config['metric_choice
 #    claimed.* Writing that sentence before you can see the answer costs nothing
 #    and is the single least-imitable credibility signal available.
 # 7. **Run the §3.10 re-annotation ceiling before training, not after.** An
-#    afternoon. Section 4's jitter band is a guess until it is measured, and if
-#    the label ceiling is low it reframes everything downstream — including
-#    whether the fine taxonomy is separable *by a human*, which is a stronger
-#    version of the question section 2 answered statistically.
+#    afternoon — but §4 changed *what it is for*. Box jitter is measurably not the
+#    binding constraint here (the median box tolerates ~38px of per-edge
+#    displacement at IoU 0.75), so the ceiling is worth measuring for **class
+#    agreement**, not localisation: whether the fine taxonomy is separable *by a
+#    human*, which is a stronger version of the question section 2 answered
+#    statistically.
 #
 # The honest negative result — "COCO mAP was adequate here" — is a good arXiv
 # note and a bad conference submission, and knowing which one you have is the
