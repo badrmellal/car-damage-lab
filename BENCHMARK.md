@@ -1,4 +1,4 @@
-# BENCHMARK.md — the protocol
+# BENCHMARK.md
 
 This file is the contract. Every number in `README.md` is produced by
 `scripts/make_report.py` from artifacts under `runs/`, under the rules written
