@@ -44,7 +44,7 @@ upsamples an interpolation. See `BENCHMARK.md` §4.
 
 ---
 
-## What this dataset actually is — measured, not assumed
+## What this dataset actually is, measured, not assumed
 
 **Correction, and it reorders the whole roadmap.** For several revisions this
 README described the Curacel export as a small-object problem: long thin
@@ -79,7 +79,7 @@ The class names explain it. `front-bumper-dent`, `doorouter-dent`, `bonnet-dent`
 `fender-dent` are **panel-level labels** — the box is drawn around the whole
 panel, not around the damage mark. The median annotation covers a quarter of the
 image. So the task is much closer to *"which panel is damaged, and how"* — panel
-classification with localisation — than to fine-grained damage detection.
+classification with localisation, than to fine-grained damage detection.
 
 Five consequences, and they are what the roadmap below is now ordered by:
 
@@ -164,35 +164,6 @@ cd car-damage-lab && .venv/bin/python scripts/py2ipynb.py
 
 ---
 
-## Run it
-
-The `.venv` is already built (torch 2.13.0 + torchvision 0.28.0, matched, MPS
-available). Sanity-check it first:
-
-```bash
-cd /Users/Apple/Desktop/Projects/my-agent/car-damage-lab && .venv/bin/python scripts/smoke_test.py
-```
-
-Then:
-
-```bash
-cd /Users/Apple/Desktop/Projects/my-agent/car-damage-lab && export ROBOFLOW_API_KEY=... && .venv/bin/jupyter lab
-```
-
-`rfdetr` for notebook 03 is installed separately so a break there can't block
-notebooks 01–02:
-
-```bash
-cd /Users/Apple/Desktop/Projects/my-agent/car-damage-lab && uv pip install --python .venv/bin/python rfdetr
-```
-
-On the 5080 box, install torch from the Blackwell index first:
-
-```bash
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
-```
-
----
 
 ## Roadmap
 
@@ -209,71 +180,6 @@ Rows are in **execution order**, not numeric order — 06 before 05 is deliberat
 The notebook filenames keep their numbers so existing paths and `BENCHMARK.md`
 cross-references stay valid.
 
-### The notebook-04 hypothesis, restated
-
-The old one was "DETR should do relatively better on the long thin scratches,
-YOLO on latency". Its premise does not exist: 97.3% of boxes are COCO-large and
-there are 51 scratch annotations in 22,006, none of them in valid. **Withdrawn.**
-
-**Hypothesis to test instead:** with panel-sized boxes and IoU-forgiving geometry,
-localisation is not where these three separate. DETR, RF-DETR and YOLO26 will be
-separated by **tail-class classification** — the nine classes under 250 train
-instances — and by latency. Concretely: the between-model spread in per-class AP50
-on the low-support classes should exceed the spread in the headline pooled AP50,
-and the TIDE split (`BENCHMARK.md` §3, nice-to-have) should put the between-model
-AP gap in the `cls` bucket rather than `loc`.
-
-**What limits the test, stated with the hypothesis rather than after it:** only
-**four** of those nine classes have any valid support to compute an AP50 on
-(`Signlight-Damage` 14, `pillar-dent` 10, `paint-chip` 7, `paint-trace` 4); the other
-five have zero valid boxes. So the "spread on the low-support classes" is a spread
-over four cells at n ≤ 14, with intervals wide enough to decline a ranking
-(`BENCHMARK.md` §3.4). The `cls`-vs-`loc` half of the prediction is the part this
-split can actually resolve, because it pools every box; the per-class half is
-suggestive at best.
-
-**What would falsify it:** the oracle-corrected TIDE deltas showing the gap living
-mainly in `loc`; or `AP75 − AP50` differing across models by more than the
-low-support-class AP does; or the ranking on pooled single-class AP (§3.4 —
-"was there damage at all", classification collapsed away) reproducing the ranking
-on 22-class mAP, which would mean the class tail is not what is separating them.
-Each of those is readable off artifacts these notebooks already write.
-
-### Why DINOv3 (06) moves ahead of SAM3 (05)
-
-The old ordering put the backbone question last. Under the measured framing it
-belongs directly after 04, on three grounds:
-
-1. **It attacks the bottleneck.** If the difficulty is fine-grained
-   classification of panel/damage-type categories with 8–70 examples, strong
-   self-supervised features are the standard answer — that regime is exactly what
-   DINOv3-class features are good at, and the ResNet-50-vs-frozen-ViT swap inside
-   nb02's own loop is the one genuinely controlled comparison in this repo
-   (`BENCHMARK.md` §1): same loop, same matcher, same schedule, same harness.
-2. **The k-NN probe needs no training at all.** Frozen features + k-NN over the
-   train set, scored through the same harness, is CPU-cheap and gives per-class
-   numbers on the tail *today*. It is cheap evidence on exactly the classes
-   where a from-scratch detector head has 8 gradients to learn from — and it
-   doubles as the floor probe `BENCHMARK.md` §3.10 already wants.
-3. **It is falsifiable on the tail specifically — but on four classes, not nine.**
-   Compare frozen-DINOv3 k-NN per-class accuracy against the trained detectors'
-   per-class AP50 on the low-support classes. Say the arithmetic out loud, because
-   it bounds the whole argument: of the nine sub-250-instance classes only
-   `Signlight-Damage` (14), `pillar-dent` (10), `paint-chip` (7) and `paint-trace`
-   (4) have *any* valid support to compare an AP50 against; the other five have
-   zero valid boxes and print `—` on both sides. So this is a four-cell comparison
-   at n ≤ 14, and it can only ever be suggestive. If the k-NN probe is competitive
-   on those four while losing on the head classes, the bottleneck is plausibly
-   representation rather than detection — which redirects the rest of the roadmap.
-   It is not a result those four cells can establish on their own.
-
-### Notebook 05 (SAM3), reframed honestly
-
-"Detect the panel, then segment the scratch inside the box" is not something this
-dataset supports. The box is the panel: the median annotation is 25.6% of the
-frame, so prompting SAM3 with it returns a **panel mask** — bumper, door, bonnet
-— not the damage region. There is no mask ground truth either, so nothing about
-the output is scoreable (`BENCHMARK.md` §6).
 
 What is left, stated plainly as limited:
 
